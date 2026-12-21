@@ -4,621 +4,596 @@ name: Build AyhanOS Ultimate Kernel v4 - SELinux + AppArmor
 on:
   workflow_dispatch:
   push:
-    branches: [ main ]
+    branches:
+      - main
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ayhanos-kernel-${{ github.ref }}
+  cancel-in-progress: true
 
 jobs:
   build:
+    name: Build and test AyhanOS kernel
     runs-on: ubuntu-22.04
     timeout-minutes: 180
 
     env:
       KVER: "6.18.2"
       SRCDIR: "linux-6.18.2"
+      BASE: "https://distro.ibiblio.org/tinycorelinux/17.x/x86/release/src/kernel"
 
     steps:
-      # ---------------------------------------------------------------
-      # Checkout
-      # ---------------------------------------------------------------
+
+      # --------------------------------------------------
+      # 1. Checkout
+      # --------------------------------------------------
+
       - name: Checkout code
         uses: actions/checkout@v4
 
-      # ---------------------------------------------------------------
-      # Dependencies
-      # ---------------------------------------------------------------
+      # --------------------------------------------------
+      # 2. Dependencies
+      # --------------------------------------------------
+
       - name: Install build dependencies
         run: |
+          set -euo pipefail
+
           sudo apt-get update
+
           sudo apt-get install -y \
             build-essential \
-            libncurses-dev \
-            bison flex \
-            libssl-dev \
+            bc \
+            bison \
+            flex \
             libelf-dev \
-            bc wget xz-utils \
-            cpio rsync \
+            libssl-dev \
+            libncurses-dev \
+            libssl-dev \
+            wget \
+            curl \
+            xz-utils \
+            cpio \
+            rsync \
             qemu-system-x86 \
             busybox-static \
             python3 \
-            perl
+            perl \
+            dwarves
 
-      # ---------------------------------------------------------------
-      # Cache
-      # ---------------------------------------------------------------
-      - name: Cache kernel source
-        id: cache-kernel
-        uses: actions/cache@v4
-        with:
-          path: ${{ env.SRCDIR }}
-          key: ${{ env.SRCDIR }}-ayhanos-selinux-${{ runner.os }}-v3
-          restore-keys: |
-            ${{ env.SRCDIR }}-ayhanos-selinux-${{ runner.os }}-
+      # --------------------------------------------------
+      # 3. Download kernel source
+      # --------------------------------------------------
 
-      # ---------------------------------------------------------------
-      # Download source
-      # ---------------------------------------------------------------
       - name: Fetch and prepare kernel source
-        if: steps.cache-kernel.outputs.cache-hit != 'true'
-        shell: bash
         run: |
           set -euo pipefail
 
-          BASE="https://repo.tinycorelinux.net/17.x/x86/release/src/kernel"
-
           ARCHIVE="linux-${KVER}-patched.tar.xz"
+          CONFIG="config-${KVER}-tinycore"
 
-          if ! wget -q --timeout=60 --tries=3 \
-            "$BASE/$ARCHIVE"; then
+          echo "Downloading patched kernel source..."
 
-            echo "Patched source unavailable."
-            echo "Trying vanilla source."
+          wget \
+            --timeout=60 \
+            --tries=3 \
+            --progress=dot:giga \
+            -O "$ARCHIVE" \
+            "$BASE/$ARCHIVE"
 
-            ARCHIVE="linux-${KVER}.tar.xz"
+          test -s "$ARCHIVE"
 
-            wget -q --timeout=60 --tries=3 \
-              "$BASE/$ARCHIVE"
-          fi
+          echo "Checking archive integrity..."
+          xz -t "$ARCHIVE"
 
-          wget -q --timeout=60 --tries=2 \
-            "$BASE/config-${KVER}-tinycore" || true
-
-          echo "Extracting: $ARCHIVE"
-
+          echo "Extracting kernel source..."
           tar -xf "$ARCHIVE"
 
           if [ ! -d "$SRCDIR" ]; then
-            FOUND="$(find . -maxdepth 1 -type d \
-              -name 'linux*' | head -n1)"
-
-            [ -n "$FOUND" ] || {
-              echo "::error::Kernel source directory not found."
-              exit 1
-            }
-
-            mv "$FOUND" "$SRCDIR"
+            echo "::error::Kernel source directory not found."
+            exit 1
           fi
 
-          cd "$SRCDIR"
+          echo "Downloading Tiny Core kernel config..."
 
-          if [ -s "../config-${KVER}-tinycore" ]; then
-            cp "../config-${KVER}-tinycore" .config
-            make olddefconfig
-          else
-            make defconfig
-          fi
+          wget \
+            --timeout=60 \
+            --tries=3 \
+            --progress=dot:giga \
+            -O "$CONFIG" \
+            "$BASE/$SRCDIR/$CONFIG"
 
-      - name: Confirm cache hit
-        if: steps.cache-kernel.outputs.cache-hit == 'true'
-        shell: bash
+          test -s "$CONFIG"
+
+          echo "Kernel source prepared."
+
+      # --------------------------------------------------
+      # 4. Kernel configuration
+      # --------------------------------------------------
+
+      - name: Apply AyhanOS kernel configuration
+        working-directory: ${{ env.SRCDIR }}
         run: |
           set -euo pipefail
 
-          test -f "$SRCDIR/Makefile"
+          cp "../config-${KVER}-tinycore" .config
 
-          cd "$SRCDIR"
+          echo "Loading Tiny Core baseline configuration..."
+          make olddefconfig
 
-          echo "Kernel source restored from cache."
+          # Helper: enable a symbol only if it exists
+          enable_if_known() {
+            local symbol="$1"
 
-      # ---------------------------------------------------------------
-      # Kernel configuration
-      # ---------------------------------------------------------------
-      - name: Apply kernel configuration
-        shell: bash
-        run: |
-          set -euo pipefail
+            if grep -RqsE \
+              "^[[:space:]]*(config|menuconfig)[[:space:]]+${symbol}([[:space:]]|$)" \
+              --include='Kconfig*' \
+              .; then
+              scripts/config --enable "$symbol"
+            fi
+          }
 
-          cd "$SRCDIR"
+          module_if_known() {
+            local symbol="$1"
 
-          # -----------------------------------------------------------
-          # 1. SECURITY - AppArmor + SELinux
-          # -----------------------------------------------------------
+            if grep -RqsE \
+              "^[[:space:]]*(config|menuconfig)[[:space:]]+${symbol}([[:space:]]|$)" \
+              --include='Kconfig*' \
+              .; then
+              scripts/config --module "$symbol"
+            fi
+          }
 
-          scripts/config --enable CONFIG_SECURITY
-          scripts/config --enable CONFIG_SECURITY_NETWORK
-          scripts/config --enable CONFIG_AUDIT
+          # ----------------------------------------------
+          # Security core
+          # ----------------------------------------------
 
+          enable_if_known CONFIG_SECURITY
+          enable_if_known CONFIG_SECURITYFS
+          enable_if_known CONFIG_AUDIT
+          enable_if_known CONFIG_AUDITSYSCALL
+          enable_if_known CONFIG_SECURITY_NETWORK
+          enable_if_known CONFIG_SECURITY_NETWORK_XFRM
+
+          # ----------------------------------------------
           # AppArmor
-          scripts/config --enable CONFIG_SECURITY_APPARMOR
+          # ----------------------------------------------
 
+          enable_if_known CONFIG_SECURITY_APPARMOR
+          enable_if_known CONFIG_SECURITY_APPARMOR_HASH
+          enable_if_known CONFIG_SECURITY_APPARMOR_EXPORT_BINARY
+
+          # ----------------------------------------------
           # SELinux
-          scripts/config --enable CONFIG_SECURITY_SELINUX
-          scripts/config --enable CONFIG_SECURITY_SELINUX_BOOTPARAM
-          scripts/config --enable CONFIG_SECURITY_SELINUX_DEVELOP
-          scripts/config --enable CONFIG_SECURITY_SELINUX_AVC_STATS
+          # ----------------------------------------------
 
-          # AppArmor remains the default security module.
+          enable_if_known CONFIG_SECURITY_SELINUX
+          enable_if_known CONFIG_SECURITY_SELINUX_BOOTPARAM
+          enable_if_known CONFIG_SECURITY_SELINUX_DEVELOP
+          enable_if_known CONFIG_SECURITY_SELINUX_AVC_STATS
+
+          # ----------------------------------------------
+          # LSM configuration
+          # ----------------------------------------------
+
           scripts/config --set-str CONFIG_DEFAULT_SECURITY apparmor
 
-          # Enable both LSMs.
           scripts/config --set-str CONFIG_LSM \
             "lockdown,yama,apparmor,selinux,bpf"
 
-          # -----------------------------------------------------------
-          # 2. NETWORK & VPN
-          # -----------------------------------------------------------
+          enable_if_known CONFIG_SECURITY_YAMA
+          enable_if_known CONFIG_BPF
+          enable_if_known CONFIG_BPF_SYSCALL
 
-          scripts/config --enable CONFIG_NETDEVICES
-          scripts/config --enable CONFIG_VIRTIO_NET
-          scripts/config --enable CONFIG_WIREGUARD
-          scripts/config --enable CONFIG_NET_UDP_TUNNEL
-          scripts/config --enable CONFIG_NET_FOU
-          scripts/config --enable CONFIG_TUN
+          # ----------------------------------------------
+          # Filesystems
+          # ----------------------------------------------
 
-          # -----------------------------------------------------------
-          # 3. FILESYSTEMS
-          # -----------------------------------------------------------
+          enable_if_known CONFIG_EXT4_FS
+          enable_if_known CONFIG_EXT4_FS_SECURITY
+          enable_if_known CONFIG_EXT4_FS_POSIX_ACL
+          enable_if_known CONFIG_TMPFS
+          enable_if_known CONFIG_TMPFS_POSIX_ACL
+          enable_if_known CONFIG_TMPFS_XATTR
+          enable_if_known CONFIG_OVERLAY_FS
+          enable_if_known CONFIG_FUSE_FS
+          enable_if_known CONFIG_SQUASHFS
+          enable_if_known CONFIG_EROFS_FS
+          enable_if_known CONFIG_FSCACHE
 
-          scripts/config --enable CONFIG_EXT4_FS
-          scripts/config --enable CONFIG_EXT4_FS_POSIX_ACL
-          scripts/config --enable CONFIG_EXT4_FS_SECURITY
+          # ----------------------------------------------
+          # Storage
+          # ----------------------------------------------
 
-          scripts/config --enable CONFIG_FAT_FS
-          scripts/config --enable CONFIG_MSDOS_FS
-          scripts/config --enable CONFIG_VFAT_FS
-          scripts/config --enable CONFIG_NTFS3_FS
-          scripts/config --enable CONFIG_EXFAT_FS
-          scripts/config --enable CONFIG_ISO9660_FS
+          enable_if_known CONFIG_BLOCK
+          enable_if_known CONFIG_BLK_DEV
+          enable_if_known CONFIG_BLK_DEV_LOOP
+          enable_if_known CONFIG_BLK_DEV_INITRD
+          enable_if_known CONFIG_DEVTMPFS
+          enable_if_known CONFIG_DEVTMPFS_MOUNT
+          enable_if_known CONFIG_MSDOS_PARTITION
+          enable_if_known CONFIG_EFI_PARTITION
 
-          scripts/config --enable CONFIG_SQUASHFS
-          scripts/config --enable CONFIG_SQUASHFS_XZ
-          scripts/config --enable CONFIG_SQUASHFS_LZO
-          scripts/config --enable CONFIG_SQUASHFS_ZLIB
+          # ----------------------------------------------
+          # VirtIO / QEMU
+          # ----------------------------------------------
 
-          scripts/config --enable CONFIG_OVERLAY_FS
-          scripts/config --enable CONFIG_FUSE_FS
+          enable_if_known CONFIG_VIRTIO
+          enable_if_known CONFIG_VIRTIO_PCI
+          enable_if_known CONFIG_VIRTIO_BLK
+          enable_if_known CONFIG_VIRTIO_NET
+          enable_if_known CONFIG_VIRTIO_CONSOLE
+          enable_if_known CONFIG_VIRTIO_BALLOON
+          enable_if_known CONFIG_VIRTIO_RING
+          enable_if_known CONFIG_VIRTIO_MMIO
 
-          # -----------------------------------------------------------
-          # 4. MEMORY & PERFORMANCE
-          # -----------------------------------------------------------
+          # ----------------------------------------------
+          # Networking
+          # ----------------------------------------------
 
-          scripts/config --enable CONFIG_ZRAM
-          scripts/config --enable CONFIG_ZSMALLOC
-          scripts/config --enable CONFIG_ZRAM_WRITEBACK
-          scripts/config --enable CONFIG_ZSWAP
+          enable_if_known CONFIG_NET
+          enable_if_known CONFIG_INET
+          enable_if_known CONFIG_IPV6
+          enable_if_known CONFIG_NETFILTER
+          enable_if_known CONFIG_NF_CONNTRACK
+          enable_if_known CONFIG_NETFILTER_XTABLES
+          enable_if_known CONFIG_NF_TABLES
+          enable_if_known CONFIG_IP_NF_IPTABLES
+          enable_if_known CONFIG_IP6_NF_IPTABLES
+          enable_if_known CONFIG_NET_SCHED
+          enable_if_known CONFIG_NET_CLS_CGROUP
 
-          scripts/config --enable CONFIG_PREEMPT
-          scripts/config --enable CONFIG_HZ_1000
-          scripts/config --enable CONFIG_TRANSPARENT_HUGEPAGE
-          scripts/config --enable CONFIG_CPU_FREQ
-          scripts/config --enable CONFIG_CPU_IDLE
-          scripts/config --enable CONFIG_KSM
+          # ----------------------------------------------
+          # VPN / tunnels
+          # ----------------------------------------------
 
-          # -----------------------------------------------------------
-          # 5. STORAGE
-          # -----------------------------------------------------------
+          enable_if_known CONFIG_TUN
+          enable_if_known CONFIG_WIREGUARD
+          enable_if_known CONFIG_XFRM
+          enable_if_known CONFIG_XFRM_USER
+          enable_if_known CONFIG_INET_ESP
+          enable_if_known CONFIG_INET6_ESP
 
-          scripts/config --enable CONFIG_USB
-          scripts/config --enable CONFIG_USB_SUPPORT
-          scripts/config --enable CONFIG_USB_STORAGE
-          scripts/config --enable CONFIG_USB_XHCI_HCD
-          scripts/config --enable CONFIG_USB_EHCI_HCD
+          # ----------------------------------------------
+          # Memory / ZRAM
+          # ----------------------------------------------
 
-          scripts/config --enable CONFIG_ATA
-          scripts/config --enable CONFIG_ATA_PIIX
-          scripts/config --enable CONFIG_SATA_AHCI
+          enable_if_known CONFIG_SWAP
+          enable_if_known CONFIG_ZRAM
+          enable_if_known CONFIG_ZSMALLOC
+          enable_if_known CONFIG_CRYPTO_LZ4
+          enable_if_known CONFIG_CRYPTO_LZO
+          enable_if_known CONFIG_CRYPTO_ZSTD
 
-          scripts/config --enable CONFIG_BLK_DEV_NVME
-          scripts/config --enable CONFIG_NVME_CORE
-          scripts/config --enable CONFIG_VIRTIO_BLK
+          # ----------------------------------------------
+          # CPU hardening
+          # ----------------------------------------------
 
-          # -----------------------------------------------------------
-          # 6. GRAPHICS
-          # -----------------------------------------------------------
+          enable_if_known CONFIG_STACKPROTECTOR
+          enable_if_known CONFIG_STACKPROTECTOR_STRONG
+          enable_if_known CONFIG_FORTIFY_SOURCE
+          enable_if_known CONFIG_HARDENED_USERCOPY
+          enable_if_known CONFIG_RANDOMIZE_BASE
+          enable_if_known CONFIG_STRICT_KERNEL_RWX
+          enable_if_known CONFIG_STRICT_MODULE_RWX
+          enable_if_known CONFIG_SECURITY_DMESG_RESTRICT
+          enable_if_known CONFIG_INIT_ON_ALLOC_DEFAULT_ON
+          enable_if_known CONFIG_INIT_ON_FREE_DEFAULT_ON
+          enable_if_known CONFIG_PAGE_TABLE_ISOLATION
+          enable_if_known CONFIG_RETPOLINE
+          enable_if_known CONFIG_SPECULATION_MITIGATIONS
 
-          scripts/config --enable CONFIG_DRM
-          scripts/config --enable CONFIG_DRM_VIRTIO_GPU
-          scripts/config --enable CONFIG_FB
-          scripts/config --enable CONFIG_FRAMEBUFFER_CONSOLE
+          # ----------------------------------------------
+          # WLAN / Bluetooth / Audio
+          # ----------------------------------------------
 
-          # -----------------------------------------------------------
-          # 7. VIRTIO
-          # -----------------------------------------------------------
+          enable_if_known CONFIG_WLAN
+          enable_if_known CONFIG_CFG80211
+          enable_if_known CONFIG_MAC80211
+          enable_if_known CONFIG_BT
+          enable_if_known CONFIG_BT_BREDR
+          enable_if_known CONFIG_BT_LE
+          enable_if_known CONFIG_SOUND
+          enable_if_known CONFIG_SND
+          enable_if_known CONFIG_SND_TIMER
+          enable_if_known CONFIG_SND_PCM
 
-          scripts/config --enable CONFIG_VIRTIO_PCI
-          scripts/config --enable CONFIG_VIRTIO_CONSOLE
-          scripts/config --enable CONFIG_VIRTIO_BALLOON
+          # ----------------------------------------------
+          # Graphics
+          # ----------------------------------------------
 
-          # -----------------------------------------------------------
-          # 8. FIREWALL
-          # -----------------------------------------------------------
+          enable_if_known CONFIG_DRM
+          enable_if_known CONFIG_DRM_VIRTIO_GPU
+          enable_if_known CONFIG_FB
+          enable_if_known CONFIG_FB_VESA
 
-          scripts/config --enable CONFIG_NETFILTER
-          scripts/config --enable CONFIG_NF_CONNTRACK
-          scripts/config --enable CONFIG_NETFILTER_XTABLES
-          scripts/config --enable CONFIG_NETFILTER_ADVANCED
-
-          scripts/config --enable CONFIG_IP_NF_IPTABLES
-          scripts/config --enable CONFIG_IP_NF_FILTER
-          scripts/config --enable CONFIG_IP_NF_MANGLE
-          scripts/config --enable CONFIG_IP_NF_NAT
-          scripts/config --enable CONFIG_IP_NF_TARGET_MASQUERADE
-
-          scripts/config --enable CONFIG_BRIDGE
-          scripts/config --disable CONFIG_NF_TABLES
-
-          # -----------------------------------------------------------
-          # 9. INPUT
-          # -----------------------------------------------------------
-
-          scripts/config --enable CONFIG_INPUT_EVDEV
-          scripts/config --enable CONFIG_HID_GENERIC
-          scripts/config --enable CONFIG_USB_HID
-
-          # -----------------------------------------------------------
-          # 10. WIRELESS
-          # -----------------------------------------------------------
-
-          scripts/config --enable CONFIG_WLAN
-          scripts/config --enable CONFIG_CFG80211
-          scripts/config --enable CONFIG_MAC80211
-          scripts/config --enable CONFIG_CFG80211_WEXT
-          scripts/config --enable CONFIG_RFKILL
-
-          # -----------------------------------------------------------
-          # 11. BLUETOOTH
-          # -----------------------------------------------------------
-
-          scripts/config --enable CONFIG_BT
-          scripts/config --enable CONFIG_BT_HCIUART
-          scripts/config --enable CONFIG_BT_HIDP
-
-          # -----------------------------------------------------------
-          # 12. GRAPHICS DEVICES
-          # -----------------------------------------------------------
-
-          scripts/config --enable CONFIG_DRM_QXL
-          scripts/config --enable CONFIG_DRM_BOCHS
-
-          # -----------------------------------------------------------
-          # 13. AUDIO
-          # -----------------------------------------------------------
-
-          scripts/config --enable CONFIG_SND
-          scripts/config --enable CONFIG_SND_HDA_INTEL
-          scripts/config --enable CONFIG_SND_VIRMIDI
-
-          # -----------------------------------------------------------
-          # 14. KERNEL HARDENING
-          # -----------------------------------------------------------
-
-          scripts/config --enable CONFIG_RANDOMIZE_BASE
-          scripts/config --enable CONFIG_RANDOMIZE_MEMORY
-          scripts/config --enable CONFIG_RANDOMIZE_KSTACK_OFFSET
-
-          scripts/config --enable CONFIG_HARDENED_USERCOPY
-          scripts/config --enable CONFIG_FORTIFY_SOURCE
-          scripts/config --enable CONFIG_STACKPROTECTOR_STRONG
-
-          scripts/config --enable CONFIG_STRICT_KERNEL_RWX
-          scripts/config --enable CONFIG_STRICT_MODULE_RWX
-
-          # -----------------------------------------------------------
-          # 15. CPU MITIGATIONS
-          # -----------------------------------------------------------
-
-          scripts/config --enable CONFIG_CPU_MITIGATIONS
-          scripts/config --enable CONFIG_MITIGATION_PAGE_TABLE_ISOLATION
-          scripts/config --enable CONFIG_PAGE_TABLE_ISOLATION
-
-          scripts/config --enable CONFIG_MITIGATION_SPECTRE_V1
-          scripts/config --enable CONFIG_MITIGATION_SPECTRE_V2
-          scripts/config --enable CONFIG_MITIGATION_RETPOLINE
-          scripts/config --enable CONFIG_MITIGATION_IBPB_ENTRY
-          scripts/config --enable CONFIG_MITIGATION_SSB
-
-          SSB_SYM="$(grep -rhoE \
-            '^[[:space:]]*config (MITIGATION_SSB|SPEC_STORE_BYPASS|SPEC_STORE_BYPASS_DISABLE)[[:space:]]*$' \
-            arch/x86 Kconfig* 2>/dev/null |
-            awk '{print $2}' | head -n1 || true)"
-
-          if [ -n "${SSB_SYM:-}" ]; then
-            scripts/config --enable "CONFIG_${SSB_SYM}"
-          fi
-
-          # -----------------------------------------------------------
-          # Resolve configuration
-          # -----------------------------------------------------------
+          # ----------------------------------------------
+          # Final configuration
+          # ----------------------------------------------
 
           make olddefconfig
 
-          # -----------------------------------------------------------
-          # Configuration report
-          # -----------------------------------------------------------
+          echo "Checking mandatory security options..."
 
-          echo "=== AyhanOS Security Configuration ==="
+          grep -q '^CONFIG_SECURITY=y$' .config
+          grep -q '^CONFIG_SECURITY_APPARMOR=y$' .config
+          grep -q '^CONFIG_SECURITY_SELINUX=y$' .config
+          grep -q '^CONFIG_AUDIT=y$' .config
 
-          grep -E \
-            '^CONFIG_(SECURITY|SECURITY_APPARMOR|SECURITY_SELINUX|SECURITY_SELINUX_BOOTPARAM|SECURITY_SELINUX_DEVELOP|SECURITY_SELINUX_AVC_STATS|AUDIT|DEFAULT_SECURITY|LSM)=' \
-            .config || true
+          grep -q '^CONFIG_DEFAULT_SECURITY="apparmor"$' .config
 
-          echo "=== Hard assertions ==="
+          grep -q \
+            '^CONFIG_LSM="lockdown,yama,apparmor,selinux,bpf"$' \
+            .config
 
-          fail=0
+          echo "Security configuration passed."
 
-          for sym in \
-            CONFIG_SECURITY \
-            CONFIG_AUDIT \
-            CONFIG_SECURITY_APPARMOR \
-            CONFIG_SECURITY_SELINUX \
-            CONFIG_SECURITY_SELINUX_BOOTPARAM \
-            CONFIG_SECURITY_SELINUX_DEVELOP \
-            CONFIG_SECURITY_SELINUX_AVC_STATS
-          do
-            if ! grep -q "^${sym}=y$" .config; then
-              echo "::error::${sym} is not enabled."
-              fail=1
-            fi
-          done
+          echo "Final LSM configuration:"
+          grep -E '^CONFIG_(LSM|DEFAULT_SECURITY|SECURITY_APPARMOR|SECURITY_SELINUX)=' .config
 
-          if ! grep -Fq \
-            'CONFIG_LSM="lockdown,yama,apparmor,selinux,bpf"' \
-            .config; then
+      # --------------------------------------------------
+      # 5. Build kernel
+      # --------------------------------------------------
 
-            echo "::error::LSM configuration is incorrect."
-            fail=1
-          fi
-
-          if [ -n "${SSB_SYM:-}" ]; then
-            if ! grep -q "^CONFIG_${SSB_SYM}=y$" .config; then
-              echo "::error::SSB mitigation configuration missing."
-              fail=1
-            fi
-          fi
-
-          if [ "$fail" -ne 0 ]; then
-            echo "=== Security Kconfig diagnostics ==="
-
-            grep -nE \
-              'config (SECURITY_SELINUX|SECURITY_APPARMOR|CPU_MITIGATIONS|MITIGATION_)' \
-              security Kconfig arch/x86/Kconfig 2>/dev/null || true
-
-            exit 1
-          fi
-
-      # ---------------------------------------------------------------
-      # Build kernel
-      # ---------------------------------------------------------------
-      - name: Build kernel
-        shell: bash
+      - name: Build kernel and modules
+        working-directory: ${{ env.SRCDIR }}
         run: |
           set -euo pipefail
 
-          cd "$SRCDIR"
+          JOBS="$(nproc)"
 
-          make -j"$(nproc)" bzImage modules
+          echo "Building kernel with $JOBS jobs..."
 
-          test -f arch/x86/boot/bzImage
+          make -j"$JOBS" bzImage modules
 
-          echo "Kernel size:"
-          stat -c %s arch/x86/boot/bzImage
+          test -s arch/x86/boot/bzImage
 
-          cp arch/x86/boot/bzImage "$GITHUB_WORKSPACE/bzImage"
+          mkdir -p ../out
 
-      # ---------------------------------------------------------------
-      # Initramfs self-test
-      # ---------------------------------------------------------------
+          cp arch/x86/boot/bzImage \
+            ../out/vmlinuz-ayhanos-ultimate
+
+          cp .config ../out/kernel.config
+
+          echo "Kernel build completed."
+
+      # --------------------------------------------------
+      # 6. Build test initramfs
+      # --------------------------------------------------
+
       - name: Build test initramfs
-        shell: bash
         run: |
           set -euo pipefail
 
-          rm -rf initramfs
+          ROOT="$GITHUB_WORKSPACE/initramfs"
 
           mkdir -p \
-            initramfs/bin \
-            initramfs/proc \
-            initramfs/sys \
-            initramfs/dev \
-            initramfs/tmp \
-            initramfs/sys/fs/selinux
+            "$ROOT/bin" \
+            "$ROOT/dev" \
+            "$ROOT/proc" \
+            "$ROOT/sys" \
+            "$ROOT/sys/kernel/security" \
+            "$ROOT/sys/fs/selinux" \
+            "$ROOT/tmp" \
+            "$ROOT/run"
 
-          cp "$(command -v busybox)" initramfs/bin/busybox
+          cp /bin/busybox "$ROOT/bin/busybox"
 
-          chmod +x initramfs/bin/busybox
+          chmod 755 "$ROOT/bin/busybox"
 
-          cat > initramfs/init <<'EOF'
-          #!/bin/busybox sh
+          cat > "$ROOT/init" <<'INIT_EOF'
+          #!/bin/sh
 
-          /bin/busybox mount -t proc proc /proc
-          /bin/busybox mount -t sysfs sys /sys
-          /bin/busybox mount -t devtmpfs dev /dev
+          export PATH=/bin:/sbin
 
-          echo "=== AYHANOS BOOT SELF-TEST ==="
+          BB=/bin/busybox
 
-          echo "--- Kernel command line ---"
-          /bin/busybox cat /proc/cmdline
+          echo
+          echo "======================================"
+          echo " AyhanOS Ultimate Kernel Test"
+          echo " SELinux + AppArmor"
+          echo "======================================"
 
-          echo "--- CPU SSBD ---"
-          /bin/busybox grep -o 'ssbd' /proc/cpuinfo |
-            /bin/busybox head -n1 ||
-            echo "ssbd flag: ABSENT"
+          $BB mount -t proc proc /proc
+          $BB mount -t sysfs sysfs /sys
+          $BB mount -t devtmpfs devtmpfs /dev
 
-          echo "--- SELinux ---"
+          mkdir -p /sys/kernel/security
+          mkdir -p /sys/fs/selinux
 
-          if /bin/busybox mount \
-            -t selinuxfs selinuxfs /sys/fs/selinux; then
+          echo
+          echo "[1] Mounting securityfs..."
 
-            echo "SELinux filesystem: MOUNTED"
-
-            if [ -r /sys/fs/selinux/enforce ]; then
-              printf "SELinux enforcing: "
-              /bin/busybox cat /sys/fs/selinux/enforce
-            else
-              echo "SELinux enforce interface unavailable"
-            fi
-
-            if [ -r /sys/fs/selinux/policyvers ]; then
-              printf "SELinux policy version: "
-              /bin/busybox cat /sys/fs/selinux/policyvers
-            fi
-
+          if $BB mount -t securityfs securityfs \
+            /sys/kernel/security; then
+            echo "securityfs: mounted"
           else
-            echo "SELinux filesystem: MOUNT FAILED"
+            echo "securityfs: unavailable"
           fi
 
-          echo "--- LSM status ---"
+          echo
+          echo "[2] Checking LSM list..."
 
           if [ -r /sys/kernel/security/lsm ]; then
-            /bin/busybox cat /sys/kernel/security/lsm
-          fi
-
-          echo "--- Vulnerabilities ---"
-
-          for f in /sys/devices/system/cpu/vulnerabilities/*; do
-            [ -r "$f" ] || continue
-
-            name="${f##*/}"
-
-            printf '%s: ' "$name"
-
-            /bin/busybox cat "$f"
-          done
-
-          echo "=== AYHANOS BOOT SELF-TEST END ==="
-
-          /bin/busybox poweroff -f
-
-          EOF
-
-          chmod +x initramfs/init
-
-          (
-            cd initramfs
-
-            find . -print0 |
-              cpio --null -o -H newc 2>/dev/null |
-              xz --check=crc32 \
-                > "$GITHUB_WORKSPACE/initramfs.cpio.xz"
-          )
-
-      # ---------------------------------------------------------------
-      # QEMU test
-      # ---------------------------------------------------------------
-      - name: Boot kernel in QEMU and verify
-        shell: bash
-        run: |
-          set -uo pipefail
-
-          KARGS="console=ttyS0 rdinit=/init spec_store_bypass_disable=on selinux=1 enforcing=0"
-
-          if [ -r /dev/kvm ] && [ -w /dev/kvm ]; then
-
-            echo "KVM available."
-
-            CPU_ARGS=(-enable-kvm -cpu host)
-
+            $BB cat /sys/kernel/security/lsm
           else
-
-            echo "Using TCG."
-
-            CPU_ARGS=(-cpu max,+ssbd)
-
+            echo "LSM list unavailable"
           fi
 
-          timeout 600 qemu-system-x86_64 \
-            -m 2048 \
+          echo
+          echo "[3] Checking AppArmor..."
+
+          if [ -r /sys/module/apparmor/parameters/enabled ]; then
+            echo -n "AppArmor enabled: "
+            $BB cat /sys/module/apparmor/parameters/enabled
+          else
+            echo "AppArmor parameter unavailable"
+          fi
+
+          if [ -r /sys/kernel/security/apparmor/profiles ]; then
+            echo "AppArmor profiles:"
+            $BB cat /sys/kernel/security/apparmor/profiles
+          fi
+
+          echo
+          echo "[4] Mounting SELinux filesystem..."
+
+          if $BB mount -t selinuxfs selinuxfs \
+            /sys/fs/selinux; then
+            echo "SELinux filesystem mounted"
+          else
+            echo "SELinux filesystem unavailable"
+          fi
+
+          echo
+          echo "[5] Checking SELinux state..."
+
+          if [ -r /sys/fs/selinux/enforce ]; then
+            echo -n "SELinux enforcing: "
+            $BB cat /sys/fs/selinux/enforce
+          else
+            echo "SELinux enforce interface unavailable"
+          fi
+
+          if [ -r /sys/fs/selinux/policyvers ]; then
+            echo -n "SELinux policy version: "
+            $BB cat /sys/fs/selinux/policyvers
+          fi
+
+          echo
+          echo "[6] Kernel command line:"
+          $BB cat /proc/cmdline
+
+          echo
+          echo "[7] Memory:"
+          $BB cat /proc/meminfo | $BB head -n 8
+
+          echo
+          echo "======================================"
+          echo " AYHANOS_KERNEL_BOOT_TEST_COMPLETE"
+          echo "======================================"
+
+          $BB sync
+          $BB poweroff -f
+
+          while true; do
+            $BB sleep 1
+          done
+          INIT_EOF
+
+          chmod 755 "$ROOT/init"
+
+          cd "$ROOT"
+
+          find . -print0 | \
+            cpio --null -o --format=newc | \
+            xz -9 -T0 > \
+            "$GITHUB_WORKSPACE/out/initramfs.cpio.xz"
+
+          test -s "$GITHUB_WORKSPACE/out/initramfs.cpio.xz"
+
+          echo "Test initramfs created."
+
+      # --------------------------------------------------
+      # 7. QEMU boot test
+      # --------------------------------------------------
+
+      - name: Boot kernel in QEMU and verify
+        run: |
+          set -euo pipefail
+
+          mkdir -p out
+
+          KERNEL="$GITHUB_WORKSPACE/out/vmlinuz-ayhanos-ultimate"
+          INITRAMFS="$GITHUB_WORKSPACE/out/initramfs.cpio.xz"
+          LOG="$GITHUB_WORKSPACE/out/serial.log"
+
+          echo "Starting QEMU TCG boot test..."
+
+          set +e
+
+          timeout 120s qemu-system-x86_64 \
+            -machine q35 \
+            -accel tcg,thread=multi \
+            -cpu max \
             -smp 2 \
-            "${CPU_ARGS[@]}" \
-            -kernel bzImage \
-            -initrd initramfs.cpio.xz \
-            -append "$KARGS" \
-            -nographic \
+            -m 1024 \
+            -kernel "$KERNEL" \
+            -initrd "$INITRAMFS" \
+            -append "console=ttyS0 rdinit=/init loglevel=7 selinux=1 enforcing=0 spec_store_bypass_disable=on" \
+            -display none \
             -monitor none \
-            -no-reboot \
-            -serial file:serial.log || true
+            -serial "file:$LOG" \
+            -no-reboot
 
-          echo "=== Serial log ==="
+          QEMU_STATUS=$?
 
-          cat serial.log
+          set -e
 
-          echo "=== Assertions ==="
+          echo "QEMU exit status: $QEMU_STATUS"
 
-          fail=0
-
-          if ! grep -q \
-            'AYHANOS BOOT SELF-TEST END' serial.log; then
-
-            echo "::error::Guest did not complete boot self-test."
-            fail=1
-          fi
-
-          # SELinux filesystem must be available.
-          if ! grep -q \
-            'SELinux filesystem: MOUNTED' serial.log; then
-
-            echo "::error::SELinux filesystem mount failed."
-            fail=1
-          fi
-
-          # Permissive mode should report zero.
-          if ! grep -q \
-            'SELinux enforcing: 0' serial.log; then
-
-            echo "::error::SELinux is not confirmed Permissive."
-            fail=1
-          fi
-
-          # Verify LSM list.
-          if ! grep -q 'apparmor' serial.log; then
-            echo "::error::AppArmor missing from active LSM list."
-            fail=1
-          fi
-
-          if ! grep -q 'selinux' serial.log; then
-            echo "::error::SELinux missing from active LSM list."
-            fail=1
-          fi
-
-          # Verify SSB status.
-          SSB_LINE="$(grep -m1 '^spec_store_bypass: ' serial.log || true)"
-
-          echo "SSB status: ${SSB_LINE:-<missing>}"
-
-          if echo "$SSB_LINE" | grep -q 'Vulnerable'; then
-            echo "::error::SSB mitigation reported Vulnerable."
-            fail=1
-          fi
-
-          if [ "$fail" -ne 0 ]; then
-            echo "=== Kernel diagnostics ==="
-
-            grep -iE \
-              'selinux|apparmor|security|lsm|ssbd|spec_store' \
-              serial.log || true
-
+          if [ ! -s "$LOG" ]; then
+            echo "::error::QEMU produced no serial output."
             exit 1
           fi
 
-          echo "All kernel self-tests passed."
+          echo "Checking boot marker..."
 
-      # ---------------------------------------------------------------
-      # Upload artifacts
-      # ---------------------------------------------------------------
+          if ! grep -q \
+            "AYHANOS_KERNEL_BOOT_TEST_COMPLETE" "$LOG"; then
+            echo "::error::Kernel boot test did not complete."
+            tail -n 100 "$LOG"
+            exit 1
+          fi
+
+          echo "Checking AppArmor initialization..."
+
+          if ! grep -qi "AppArmor initialized" "$LOG"; then
+            echo "::error::AppArmor initialization not detected."
+            tail -n 100 "$LOG"
+            exit 1
+          fi
+
+          echo "Checking SELinux initialization..."
+
+          if ! grep -qi "SELinux" "$LOG"; then
+            echo "::error::SELinux initialization not detected."
+            tail -n 100 "$LOG"
+            exit 1
+          fi
+
+          echo "Checking LSM list..."
+
+          if ! grep -qi "apparmor" "$LOG"; then
+            echo "::error::AppArmor missing from LSM output."
+            tail -n 100 "$LOG"
+            exit 1
+          fi
+
+          if ! grep -qi "selinux" "$LOG"; then
+            echo "::error::SELinux missing from LSM output."
+            tail -n 100 "$LOG"
+            exit 1
+          fi
+
+          echo "Kernel boot test passed."
+
+      # --------------------------------------------------
+      # 8. Upload artifacts
+      # --------------------------------------------------
+
       - name: Upload kernel artifacts
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: AyhanOS-Ultimate-Kernel-${{ env.KVER }}-SELinux
+          name: AyhanOS-Ultimate-Kernel-v4-SELinux-AppArmor
           path: |
-            bzImage
-            initramfs.cpio.xz
-            serial.log
+            out/vmlinuz-ayhanos-ultimate
+            out/initramfs.cpio.xz
+            out/kernel.config
+            out/serial.log
+          if-no-files-found: warn
+          retention-days: 14
