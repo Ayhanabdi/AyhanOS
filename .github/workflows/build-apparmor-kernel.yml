@@ -3,6 +3,7 @@ name: Build AyhanOS Kernel v5 - SELinux AppArmor KVM
 
 on:
   workflow_dispatch:
+
   push:
     branches:
       - main
@@ -30,10 +31,19 @@ jobs:
     timeout-minutes: 180
 
     steps:
+
+      # ==========================================
+      # 1. CHECKOUT REPOSITORY
+      # ==========================================
+
       - name: Checkout Repository
         uses: actions/checkout@v4
         with:
           fetch-depth: 1
+
+      # ==========================================
+      # 2. INSTALL BUILD DEPENDENCIES
+      # ==========================================
 
       - name: Install Build Dependencies
         shell: bash
@@ -64,6 +74,10 @@ jobs:
             kmod \
             file
 
+      # ==========================================
+      # 3. PREPARE LINUX SOURCE
+      # ==========================================
+
       - name: Prepare Linux Kernel Source
         shell: bash
         run: |
@@ -72,7 +86,7 @@ jobs:
           mkdir -p src
 
           if [[ -f "${KERNEL_SRC}/Makefile" ]]; then
-            echo "Using repository Linux source."
+            echo "Using Linux source from repository."
           else
             echo "Downloading Linux ${KERNEL_VERSION}..."
 
@@ -85,9 +99,12 @@ jobs:
             rm -f linux-kernel.tar.xz
           fi
 
-          test -f "${KERNEL_SRC}/Makefile"
+          KERNEL_DIR="${GITHUB_WORKSPACE}/${KERNEL_SRC}"
 
-          VERSION="$(make -s -C "${KERNEL_SRC}" kernelversion)"
+          test -f "${KERNEL_DIR}/Makefile"
+          test -f "${KERNEL_DIR}/scripts/config"
+
+          VERSION="$(make -s -C "${KERNEL_DIR}" kernelversion)"
 
           echo "Detected kernel version: ${VERSION}"
 
@@ -96,118 +113,242 @@ jobs:
             exit 1
           fi
 
+          echo "Linux source preparation successful."
+
+      # ==========================================
+      # 4. DEBUG KERNEL SOURCE
+      # ==========================================
+
+      - name: Debug Kernel Source
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+
+          KERNEL_DIR="${GITHUB_WORKSPACE}/${KERNEL_SRC}"
+
+          echo "Workspace:"
+          pwd
+
+          echo "Kernel source:"
+          ls -la "${KERNEL_DIR}"
+
+          echo "Kernel scripts:"
+          ls -la "${KERNEL_DIR}/scripts"
+
+          echo "Config utility:"
+          ls -l "${KERNEL_DIR}/scripts/config"
+
+          test -f "${KERNEL_DIR}/scripts/config"
+
+          echo "scripts/config exists."
+
+      # ==========================================
+      # 5. CONFIGURE AYHANOS KERNEL
+      # ==========================================
+
       - name: Configure AyhanOS Kernel
         shell: bash
         run: |
           set -Eeuo pipefail
 
-          mkdir -p "${BUILD_DIR}" "${OUT_DIR}"
+          KERNEL_DIR="${GITHUB_WORKSPACE}/${KERNEL_SRC}"
+          BUILD_PATH="${GITHUB_WORKSPACE}/${BUILD_DIR}"
+          OUTPUT_PATH="${GITHUB_WORKSPACE}/${OUT_DIR}"
 
-          make -C "${KERNEL_SRC}" \
-            O="${BUILD_DIR}" \
+          CONFIG_TOOL="${KERNEL_DIR}/scripts/config"
+          CONFIG="${BUILD_PATH}/.config"
+
+          mkdir -p "${BUILD_PATH}" "${OUTPUT_PATH}"
+
+          # Verify source files
+          test -f "${KERNEL_DIR}/Makefile"
+          test -f "${CONFIG_TOOL}"
+
+          chmod +x "${CONFIG_TOOL}"
+
+          # Generate x86-64 default configuration
+          make -C "${KERNEL_DIR}" \
+            O="${BUILD_PATH}" \
             ARCH=x86_64 \
             x86_64_defconfig
 
-          CONFIG="${GITHUB_WORKSPACE}/${BUILD_DIR}/.config"
+          test -f "${CONFIG}"
 
-          scripts/config --file "${CONFIG}" --enable CONFIG_64BIT
-          scripts/config --file "${CONFIG}" --enable CONFIG_X86_64
+          # IMPORTANT:
+          # Run scripts/config from the kernel source directory.
+          # This prevents relative-path failures.
 
-          # Kernel modules
-          scripts/config --file "${CONFIG}" --enable CONFIG_MODULES
-          scripts/config --file "${CONFIG}" --enable CONFIG_MODULE_UNLOAD
+          config() {
+            (
+              cd "${KERNEL_DIR}"
+              ./scripts/config --file "${CONFIG}" "$@"
+            )
+          }
 
-          # Security framework
-          scripts/config --file "${CONFIG}" --enable CONFIG_SECURITY
-          scripts/config --file "${CONFIG}" --enable CONFIG_SECURITYFS
-          scripts/config --file "${CONFIG}" --enable CONFIG_SECURITY_PATH
-          scripts/config --file "${CONFIG}" --enable CONFIG_AUDIT
-          scripts/config --file "${CONFIG}" --enable CONFIG_AUDITSYSCALL
+          # ------------------------------------------
+          # ARCHITECTURE
+          # ------------------------------------------
 
-          # SELinux
-          scripts/config --file "${CONFIG}" --enable CONFIG_SECURITY_SELINUX
-          scripts/config --file "${CONFIG}" --enable CONFIG_SECURITY_SELINUX_BOOTPARAM
-          scripts/config --file "${CONFIG}" --enable CONFIG_SECURITY_SELINUX_DEVELOP
-          scripts/config --file "${CONFIG}" --enable CONFIG_SECURITY_SELINUX_AVC_STATS
+          config --enable CONFIG_64BIT
+          config --enable CONFIG_X86_64
 
-          # AppArmor
-          scripts/config --file "${CONFIG}" --enable CONFIG_SECURITY_APPARMOR
-          scripts/config --file "${CONFIG}" --enable CONFIG_SECURITY_APPARMOR_BOOTPARAM
-          scripts/config --file "${CONFIG}" --enable CONFIG_SECURITY_APPARMOR_HASH
+          # ------------------------------------------
+          # KERNEL MODULES
+          # ------------------------------------------
 
+          config --enable CONFIG_MODULES
+          config --enable CONFIG_MODULE_UNLOAD
+
+          # ------------------------------------------
+          # SECURITY FRAMEWORK
+          # ------------------------------------------
+
+          config --enable CONFIG_SECURITY
+          config --enable CONFIG_SECURITYFS
+          config --enable CONFIG_SECURITY_PATH
+
+          config --enable CONFIG_AUDIT
+          config --enable CONFIG_AUDITSYSCALL
+
+          # ------------------------------------------
+          # SELINUX
+          # ------------------------------------------
+
+          config --enable CONFIG_SECURITY_SELINUX
+
+          config --enable CONFIG_SECURITY_SELINUX_BOOTPARAM
+          config --enable CONFIG_SECURITY_SELINUX_DEVELOP
+          config --enable CONFIG_SECURITY_SELINUX_AVC_STATS
+
+          # ------------------------------------------
+          # APPARMOR
+          # ------------------------------------------
+
+          config --enable CONFIG_SECURITY_APPARMOR
+
+          config --enable CONFIG_SECURITY_APPARMOR_BOOTPARAM
+          config --enable CONFIG_SECURITY_APPARMOR_HASH
+
+          # ------------------------------------------
           # BPF LSM
-          scripts/config --file "${CONFIG}" --enable CONFIG_BPF
-          scripts/config --file "${CONFIG}" --enable CONFIG_BPF_SYSCALL
-          scripts/config --file "${CONFIG}" --enable CONFIG_BPF_LSM
+          # ------------------------------------------
 
-          # LSM stacking and order
-          scripts/config --file "${CONFIG}" \
-            --set-str CONFIG_LSM \
+          config --enable CONFIG_BPF
+          config --enable CONFIG_BPF_SYSCALL
+          config --enable CONFIG_BPF_LSM
+
+          # ------------------------------------------
+          # LSM STACKING
+          # ------------------------------------------
+
+          config --set-str CONFIG_LSM \
             "landlock,lockdown,yama,integrity,apparmor,selinux,bpf"
 
-          # Virtualization / KVM host support
-          scripts/config --file "${CONFIG}" --enable CONFIG_VIRTUALIZATION
-          scripts/config --file "${CONFIG}" --enable CONFIG_KVM
-          scripts/config --file "${CONFIG}" --module CONFIG_KVM_INTEL
-          scripts/config --file "${CONFIG}" --module CONFIG_KVM_AMD
+          # ------------------------------------------
+          # VIRTUALIZATION
+          # ------------------------------------------
 
-          # KVM guest support
-          scripts/config --file "${CONFIG}" --enable CONFIG_KVM_GUEST
+          config --enable CONFIG_VIRTUALIZATION
 
-          # Vhost
-          scripts/config --file "${CONFIG}" --module CONFIG_VHOST
-          scripts/config --file "${CONFIG}" --module CONFIG_VHOST_NET
-          scripts/config --file "${CONFIG}" --module CONFIG_VHOST_VSOCK
+          # KVM HOST
+          config --enable CONFIG_KVM
 
+          # Intel KVM
+          config --module CONFIG_KVM_INTEL
+
+          # AMD KVM
+          config --module CONFIG_KVM_AMD
+
+          # KVM GUEST
+          config --enable CONFIG_KVM_GUEST
+
+          # ------------------------------------------
+          # VHOST
+          # ------------------------------------------
+
+          config --module CONFIG_VHOST
+          config --module CONFIG_VHOST_NET
+          config --module CONFIG_VHOST_VSOCK
+
+          # ------------------------------------------
           # IOMMU
-          scripts/config --file "${CONFIG}" --enable CONFIG_IOMMU_SUPPORT
-          scripts/config --file "${CONFIG}" --enable CONFIG_INTEL_IOMMU
-          scripts/config --file "${CONFIG}" --enable CONFIG_AMD_IOMMU
+          # ------------------------------------------
 
-          # Virtio
-          scripts/config --file "${CONFIG}" --enable CONFIG_VIRTIO
-          scripts/config --file "${CONFIG}" --enable CONFIG_VIRTIO_PCI
-          scripts/config --file "${CONFIG}" --enable CONFIG_VIRTIO_BLK
-          scripts/config --file "${CONFIG}" --enable CONFIG_VIRTIO_NET
-          scripts/config --file "${CONFIG}" --enable CONFIG_VIRTIO_CONSOLE
-          scripts/config --file "${CONFIG}" --enable CONFIG_VIRTIO_BALLOON
-          scripts/config --file "${CONFIG}" --enable CONFIG_HW_RANDOM_VIRTIO
+          config --enable CONFIG_IOMMU_SUPPORT
+          config --enable CONFIG_INTEL_IOMMU
+          config --enable CONFIG_AMD_IOMMU
 
-          # Initramfs and filesystems
-          scripts/config --file "${CONFIG}" --enable CONFIG_BLK_DEV_INITRD
-          scripts/config --file "${CONFIG}" --enable CONFIG_DEVTMPFS
-          scripts/config --file "${CONFIG}" --enable CONFIG_DEVTMPFS_MOUNT
-          scripts/config --file "${CONFIG}" --enable CONFIG_PROC_FS
-          scripts/config --file "${CONFIG}" --enable CONFIG_SYSFS
-          scripts/config --file "${CONFIG}" --enable CONFIG_TMPFS
-          scripts/config --file "${CONFIG}" --enable CONFIG_EXT4_FS
+          # ------------------------------------------
+          # VIRTIO
+          # ------------------------------------------
 
-          # Networking
-          scripts/config --file "${CONFIG}" --enable CONFIG_NET
-          scripts/config --file "${CONFIG}" --enable CONFIG_INET
-          scripts/config --file "${CONFIG}" --enable CONFIG_PACKET
-          scripts/config --file "${CONFIG}" --enable CONFIG_UNIX
+          config --enable CONFIG_VIRTIO
+          config --enable CONFIG_VIRTIO_PCI
+          config --enable CONFIG_VIRTIO_BLK
+          config --enable CONFIG_VIRTIO_NET
+          config --enable CONFIG_VIRTIO_CONSOLE
+          config --enable CONFIG_VIRTIO_BALLOON
+          config --enable CONFIG_HW_RANDOM_VIRTIO
 
-          # Serial console
-          scripts/config --file "${CONFIG}" --enable CONFIG_TTY
-          scripts/config --file "${CONFIG}" --enable CONFIG_SERIAL_8250
-          scripts/config --file "${CONFIG}" --enable CONFIG_SERIAL_8250_CONSOLE
+          # ------------------------------------------
+          # INITRAMFS
+          # ------------------------------------------
 
-          make -C "${KERNEL_SRC}" \
-            O="${BUILD_DIR}" \
+          config --enable CONFIG_BLK_DEV_INITRD
+
+          # ------------------------------------------
+          # FILESYSTEMS
+          # ------------------------------------------
+
+          config --enable CONFIG_DEVTMPFS
+          config --enable CONFIG_DEVTMPFS_MOUNT
+
+          config --enable CONFIG_PROC_FS
+          config --enable CONFIG_SYSFS
+          config --enable CONFIG_TMPFS
+
+          config --enable CONFIG_EXT4_FS
+
+          # ------------------------------------------
+          # NETWORKING
+          # ------------------------------------------
+
+          config --enable CONFIG_NET
+          config --enable CONFIG_INET
+          config --enable CONFIG_PACKET
+          config --enable CONFIG_UNIX
+
+          # ------------------------------------------
+          # SERIAL CONSOLE
+          # ------------------------------------------
+
+          config --enable CONFIG_TTY
+          config --enable CONFIG_SERIAL_8250
+          config --enable CONFIG_SERIAL_8250_CONSOLE
+
+          # ------------------------------------------
+          # RESOLVE KCONFIG DEPENDENCIES
+          # ------------------------------------------
+
+          make -C "${KERNEL_DIR}" \
+            O="${BUILD_PATH}" \
             ARCH=x86_64 \
             olddefconfig
 
-          cp "${CONFIG}" "${OUT_DIR}/kernel.config"
+          cp "${CONFIG}" "${OUTPUT_PATH}/kernel.config"
 
           echo "Kernel configuration completed."
+
+      # ==========================================
+      # 6. VERIFY CONFIGURATION
+      # ==========================================
 
       - name: Verify Kernel Configuration
         shell: bash
         run: |
           set -Eeuo pipefail
 
-          CONFIG="${BUILD_DIR}/.config"
+          CONFIG="${GITHUB_WORKSPACE}/${BUILD_DIR}/.config"
 
           require_config() {
             if ! grep -q "^${1}=" "${CONFIG}"; then
@@ -216,70 +357,138 @@ jobs:
             fi
           }
 
+          # Architecture
           require_config CONFIG_X86_64
+
+          # Modules
           require_config CONFIG_MODULES
+
+          # Security
+          require_config CONFIG_SECURITY
           require_config CONFIG_SECURITY_SELINUX
           require_config CONFIG_SECURITY_APPARMOR
+
+          # KVM
           require_config CONFIG_KVM
           require_config CONFIG_KVM_INTEL
           require_config CONFIG_KVM_AMD
+
+          # Virtualization
+          require_config CONFIG_VIRTUALIZATION
           require_config CONFIG_VHOST
+
+          # Virtio
           require_config CONFIG_VIRTIO
+          require_config CONFIG_VIRTIO_PCI
+
+          # Initramfs
           require_config CONFIG_BLK_DEV_INITRD
 
+          # Verify expected values
           grep -q '^CONFIG_KVM=y$' "${CONFIG}"
           grep -q '^CONFIG_KVM_INTEL=m$' "${CONFIG}"
           grep -q '^CONFIG_KVM_AMD=m$' "${CONFIG}"
 
+          grep -q '^CONFIG_SECURITY_SELINUX=y$' "${CONFIG}"
+          grep -q '^CONFIG_SECURITY_APPARMOR=y$' "${CONFIG}"
+
+          echo
+          echo "Effective LSM configuration:"
           grep '^CONFIG_LSM=' "${CONFIG}"
 
-          echo "Required kernel configuration verified."
+          echo
+          echo "KVM configuration:"
+          grep -E '^CONFIG_KVM(=|_)' "${CONFIG}"
+
+          echo
+          echo "Security configuration:"
+          grep -E '^CONFIG_SECURITY_(SELINUX|APPARMOR)=' "${CONFIG}"
+
+          echo
+          echo "All required configuration checks passed."
+
+      # ==========================================
+      # 7. COMPILE KERNEL
+      # ==========================================
 
       - name: Compile AyhanOS Kernel
         shell: bash
         run: |
           set -Eeuo pipefail
 
-          make -C "${KERNEL_SRC}" \
-            O="${BUILD_DIR}" \
+          KERNEL_DIR="${GITHUB_WORKSPACE}/${KERNEL_SRC}"
+          BUILD_PATH="${GITHUB_WORKSPACE}/${BUILD_DIR}"
+          OUTPUT_PATH="${GITHUB_WORKSPACE}/${OUT_DIR}"
+
+          mkdir -p "${OUTPUT_PATH}/kernel"
+
+          make -C "${KERNEL_DIR}" \
+            O="${BUILD_PATH}" \
             ARCH=x86_64 \
             -j"$(nproc)" \
             bzImage modules \
-            2>&1 | tee "${OUT_DIR}/kernel-build.log"
+            2>&1 | tee "${OUTPUT_PATH}/kernel-build.log"
 
-          test -s "${BUILD_DIR}/arch/x86/boot/bzImage"
+          test -s "${BUILD_PATH}/arch/x86/boot/bzImage"
 
-          mkdir -p "${OUT_DIR}/kernel"
-
-          cp "${BUILD_DIR}/arch/x86/boot/bzImage" \
-            "${OUT_DIR}/kernel/vmlinuz-ayhanos-v5"
+          cp "${BUILD_PATH}/arch/x86/boot/bzImage" \
+            "${OUTPUT_PATH}/kernel/vmlinuz-ayhanos-v5"
 
           echo "Kernel compilation successful."
+
+      # ==========================================
+      # 8. INSTALL KERNEL MODULES
+      # ==========================================
 
       - name: Install Kernel Modules
         shell: bash
         run: |
           set -Eeuo pipefail
 
-          MODULE_ROOT="${GITHUB_WORKSPACE}/out/modules-root"
+          KERNEL_DIR="${GITHUB_WORKSPACE}/${KERNEL_SRC}"
+          BUILD_PATH="${GITHUB_WORKSPACE}/${BUILD_DIR}"
 
-          make -C "${KERNEL_SRC}" \
-            O="${BUILD_DIR}" \
+          MODULE_ROOT="${GITHUB_WORKSPACE}/out/modules-root"
+          OUTPUT_PATH="${GITHUB_WORKSPACE}/${OUT_DIR}"
+
+          mkdir -p "${MODULE_ROOT}"
+
+          make -C "${KERNEL_DIR}" \
+            O="${BUILD_PATH}" \
             ARCH=x86_64 \
             modules_install \
             INSTALL_MOD_PATH="${MODULE_ROOT}"
 
-          find "${MODULE_ROOT}" -type f \
-            \( -name 'kvm-intel.ko*' -o -name 'kvm-amd.ko*' \) \
+          echo "Checking Intel KVM module..."
+
+          find "${MODULE_ROOT}" \
+            -type f \
+            -name 'kvm-intel.ko*' \
             -print
 
-          find "${MODULE_ROOT}" -type f -name 'kvm-intel.ko*' | grep -q .
-          find "${MODULE_ROOT}" -type f -name 'kvm-amd.ko*' | grep -q .
+          find "${MODULE_ROOT}" \
+            -type f \
+            -name 'kvm-intel.ko*' | grep -q .
 
-          tar -czf "${OUT_DIR}/kernel-modules.tar.gz" \
+          echo "Checking AMD KVM module..."
+
+          find "${MODULE_ROOT}" \
+            -type f \
+            -name 'kvm-amd.ko*' \
+            -print
+
+          find "${MODULE_ROOT}" \
+            -type f \
+            -name 'kvm-amd.ko*' | grep -q .
+
+          tar -czf "${OUTPUT_PATH}/kernel-modules.tar.gz" \
             -C "${MODULE_ROOT}" .
 
           echo "Kernel modules installed and archived."
+
+      # ==========================================
+      # 9. BUILD BUSYBOX INITRAMFS
+      # ==========================================
 
       - name: Build BusyBox Initramfs
         shell: bash
@@ -287,10 +496,23 @@ jobs:
           set -Eeuo pipefail
 
           ROOTFS="${GITHUB_WORKSPACE}/build/initramfs"
+          OUTPUT_PATH="${GITHUB_WORKSPACE}/${OUT_DIR}"
 
-          mkdir -p "${ROOTFS}"/{bin,sbin,etc,proc,sys,dev,run,tmp,mnt}
+          mkdir -p "${ROOTFS}"/{
+            bin,
+            sbin,
+            etc,
+            proc,
+            sys,
+            dev,
+            run,
+            tmp,
+            mnt
+          }
 
-          cp "$(command -v busybox)" "${ROOTFS}/bin/busybox"
+          BUSYBOX="$(command -v busybox)"
+
+          cp "${BUSYBOX}" "${ROOTFS}/bin/busybox"
 
           chmod +x "${ROOTFS}/bin/busybox"
 
@@ -311,18 +533,29 @@ jobs:
           echo "======================================"
 
           mkdir -p /proc /sys /dev /run
+          mkdir -p /sys/kernel/security
 
           mount -t devtmpfs devtmpfs /dev 2>/dev/null || true
           mount -t proc proc /proc 2>/dev/null || true
           mount -t sysfs sysfs /sys 2>/dev/null || true
-          mount -t securityfs securityfs /sys/kernel/security 2>/dev/null || true
 
-          echo "Architecture: $(uname -m)"
+          mount -t securityfs securityfs \
+            /sys/kernel/security 2>/dev/null || true
+
+          echo
+          echo "System architecture:"
+          uname -m
+
+          echo
+          echo "Kernel version:"
+          uname -r
 
           LSM_FILE="/sys/kernel/security/lsm"
 
           if [ -r "$LSM_FILE" ]; then
-              echo "Active LSMs:"
+
+              echo
+              echo "Active Linux Security Modules:"
               cat "$LSM_FILE"
 
               LSM_LIST="$(cat "$LSM_FILE")"
@@ -337,15 +570,27 @@ jobs:
                   *) SELINUX_OK=0 ;;
               esac
 
-              if [ "$APPARMOR_OK" = "1" ] && [ "$SELINUX_OK" = "1" ]; then
+              if [ "$APPARMOR_OK" = "1" ] &&
+                 [ "$SELINUX_OK" = "1" ]; then
+
+                  echo
                   echo "SELinux: REGISTERED"
                   echo "AppArmor: REGISTERED"
+
+                  echo
                   echo "AYHANOS_KERNEL_BOOT_TEST_COMPLETE"
+
               else
+
+                  echo
                   echo "ERROR: Required LSMs are not both registered."
+
               fi
+
           else
+
               echo "ERROR: LSM interface unavailable."
+
           fi
 
           echo
@@ -354,6 +599,7 @@ jobs:
           while true; do
               sleep 3600
           done
+
           INIT
 
           chmod +x "${ROOTFS}/init"
@@ -362,24 +608,34 @@ jobs:
 
           (
             cd "${ROOTFS}"
+
             find . -print0 |
               sort -z |
               cpio --null -o --format=newc |
               gzip -9
-          ) > "${OUT_DIR}/ayhanos-initramfs.cpio.gz"
+          ) > "${OUTPUT_PATH}/ayhanos-initramfs.cpio.gz"
 
-          test -s "${OUT_DIR}/ayhanos-initramfs.cpio.gz"
+          test -s "${OUTPUT_PATH}/ayhanos-initramfs.cpio.gz"
 
-          echo "Initramfs created."
+          echo "Initramfs created successfully."
+
+      # ==========================================
+      # 10. QEMU TCG BOOT TEST
+      # ==========================================
 
       - name: QEMU TCG Boot Test
         shell: bash
         run: |
           set -Eeuo pipefail
 
-          KERNEL="${OUT_DIR}/kernel/vmlinuz-ayhanos-v5"
-          INITRAMFS="${OUT_DIR}/ayhanos-initramfs.cpio.gz"
-          LOG="${OUT_DIR}/qemu-boot.log"
+          KERNEL="${GITHUB_WORKSPACE}/out/kernel/vmlinuz-ayhanos-v5"
+
+          INITRAMFS="${GITHUB_WORKSPACE}/out/ayhanos-initramfs.cpio.gz"
+
+          LOG="${GITHUB_WORKSPACE}/out/qemu-boot.log"
+
+          test -s "${KERNEL}"
+          test -s "${INITRAMFS}"
 
           set +e
 
@@ -393,30 +649,40 @@ jobs:
               -m 1024 \
               -kernel "${KERNEL}" \
               -initrd "${INITRAMFS}" \
-              -append "console=ttyS0,115200n8 rdinit=/init loglevel=7 lsm=landlock,lockdown,yama,integrity,apparmor,selinux,bpf selinux=1 enforcing=1" \
+              -append "console=ttyS0,115200n8 rdinit=/init loglevel=7 lsm=landlock,lockdown,yama,integrity,apparmor,selinux,bpf apparmor=1 selinux=1 enforcing=1" \
               -display none \
               -serial stdio \
               -no-reboot \
               2>&1 | tee "${LOG}"
 
-          QEMU_STATUS=${PIPESTATUS[0]}
+          QEMU_STATUS=("${PIPESTATUS[@]}")
 
           set -e
 
-          if ! grep -q "AYHANOS_KERNEL_BOOT_TEST_COMPLETE" "${LOG}"; then
+          echo "QEMU exit status: ${QEMU_STATUS[0]}"
+
+          if ! grep -q \
+            "AYHANOS_KERNEL_BOOT_TEST_COMPLETE" "${LOG}"; then
+
             echo "ERROR: QEMU boot test failed."
-            echo "QEMU exit status: ${QEMU_STATUS}"
             exit 1
+
           fi
 
           echo "QEMU boot test passed."
+
+      # ==========================================
+      # 11. CREATE BUILD INFORMATION
+      # ==========================================
 
       - name: Create Build Information
         shell: bash
         run: |
           set -Eeuo pipefail
 
-          cat > "${OUT_DIR}/BUILD-INFO.txt" <<EOF
+          OUTPUT_PATH="${GITHUB_WORKSPACE}/${OUT_DIR}"
+
+          cat > "${OUTPUT_PATH}/BUILD-INFO.txt" <<EOF
           AyhanOS Kernel v5
           =================
 
@@ -432,39 +698,29 @@ jobs:
           Virtualization:
           - KVM Intel
           - KVM AMD
+          - KVM Guest
           - Vhost
           - Virtio
           - IOMMU
 
+          Build:
+          - Linux Kernel
+          - Kernel Modules
+          - BusyBox Initramfs
+
           Boot Test:
           - QEMU
           - TCG
-          - BusyBox Initramfs
+          - x86-64
 
           Build Status: SUCCESS
           EOF
 
-      - name: Commit and Push Linux Source
-        shell: bash
-        run: |
-          set -Eeuo pipefail
+          echo "Build information created."
 
-          git config user.name "github-actions[bot]"
-          git config user.email \
-            "41898282+github-actions[bot]@users.noreply.github.com"
-
-          git add -A -- "${KERNEL_SRC}"
-
-          if git diff --cached --quiet; then
-            echo "Linux source is already up to date."
-          else
-            git commit -m \
-              "Add Linux ${KERNEL_VERSION} source for AyhanOS Kernel v5 [skip ci]"
-
-            git push origin "HEAD:${GITHUB_REF_NAME}"
-
-            echo "Linux source committed and pushed successfully."
-          fi
+      # ==========================================
+      # 12. UPLOAD BUILD ARTIFACTS
+      # ==========================================
 
       - name: Upload Kernel Build Artifacts
         uses: actions/upload-artifact@v4
@@ -480,3 +736,67 @@ jobs:
             out/BUILD-INFO.txt
           if-no-files-found: error
           retention-days: 30
+
+      # ==========================================
+      # 13. COMMIT AND PUSH SOURCE TO GITHUB
+      # ==========================================
+
+      - name: Commit and Push Linux Source
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+
+          KERNEL_DIR="${KERNEL_SRC}"
+
+          git config user.name "github-actions[bot]"
+
+          git config user.email \
+            "41898282+github-actions[bot]@users.noreply.github.com"
+
+          echo "Checking Linux source changes..."
+
+          git add -A -- "${KERNEL_DIR}"
+
+          if git diff --cached --quiet; then
+
+            echo "Linux source is already up to date."
+            echo "No commit required."
+
+          else
+
+            git commit -m \
+              "Add Linux ${KERNEL_VERSION} source for AyhanOS Kernel v5 [skip ci]"
+
+            echo "Pushing Linux source to GitHub..."
+
+            git push origin "HEAD:${GITHUB_REF_NAME}"
+
+            echo "Linux source committed and pushed successfully."
+
+          fi
+
+      # ==========================================
+      # 14. FINAL STATUS
+      # ==========================================
+
+      - name: Final Build Status
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+
+          echo
+          echo "======================================"
+          echo "       AYHANOS KERNEL V5"
+          echo "======================================"
+          echo
+          echo "Linux Version: ${KERNEL_VERSION}"
+          echo "Architecture: x86_64"
+          echo "SELinux: Configured"
+          echo "AppArmor: Configured"
+          echo "KVM Intel: Configured"
+          echo "KVM AMD: Configured"
+          echo "QEMU TCG: Boot Test Passed"
+          echo "Source: Commit and Push Step Completed"
+          echo
+          echo "BUILD WORKFLOW COMPLETED"
+          echo "======================================"
