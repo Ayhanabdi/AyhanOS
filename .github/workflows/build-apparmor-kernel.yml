@@ -27,19 +27,14 @@ jobs:
     timeout-minutes: 180
 
     steps:
-      # --------------------------------------------------
-      # 1. Checkout Repository
-      # --------------------------------------------------
 
+      # 1. Checkout Repository
       - name: Checkout Repository
         uses: actions/checkout@v4
         with:
           fetch-depth: 0
 
-      # --------------------------------------------------
       # 2. Install Build Dependencies
-      # --------------------------------------------------
-
       - name: Install Build Dependencies
         shell: bash
         run: |
@@ -63,30 +58,27 @@ jobs:
             dwarves \
             python3
 
-      # --------------------------------------------------
       # 3. Prepare Linux Kernel Source
-      # --------------------------------------------------
-
       - name: Prepare Linux Kernel Source
         shell: bash
         run: |
           set -Eeuo pipefail
 
-          KERNEL_SRC="${GITHUB_WORKSPACE}/${KERNEL_SRC}"
+          SOURCE="${GITHUB_WORKSPACE}/${KERNEL_SRC}"
 
-          mkdir -p "$(dirname "${KERNEL_SRC}")"
+          mkdir -p "$(dirname "${SOURCE}")"
 
-          if [[ -d "${KERNEL_SRC}" ]]; then
+          if [[ -d "${SOURCE}" ]]; then
             echo "Using existing Linux kernel source."
 
-            if [[ ! -f "${KERNEL_SRC}/Makefile" ]]; then
-              echo "ERROR: Existing kernel source is incomplete."
+            if [[ ! -f "${SOURCE}/Makefile" ]]; then
+              echo "ERROR: Kernel source directory is incomplete."
               exit 1
             fi
           else
             echo "Downloading Linux ${KERNEL_VERSION}..."
 
-            mkdir -p "${KERNEL_SRC}"
+            mkdir -p "${SOURCE}"
 
             curl -fL --retry 5 --retry-delay 3 \
               "https://cdn.kernel.org/pub/linux/kernel/v6.x/linux-${KERNEL_VERSION}.tar.xz" \
@@ -94,39 +86,35 @@ jobs:
 
             tar -xJf /tmp/linux-kernel.tar.xz \
               --strip-components=1 \
-              -C "${KERNEL_SRC}"
+              -C "${SOURCE}"
           fi
 
-          test -f "${KERNEL_SRC}/Makefile"
-          test -f "${KERNEL_SRC}/scripts/config"
+          test -f "${SOURCE}/Makefile"
+          test -f "${SOURCE}/scripts/config"
 
-          chmod +x "${KERNEL_SRC}/scripts/config"
+          chmod +x "${SOURCE}/scripts/config"
 
-          echo "Kernel source ready."
-          echo "Kernel version: ${KERNEL_VERSION}"
-          echo "Source: ${KERNEL_SRC}"
+          echo "Linux source is ready."
 
-      # --------------------------------------------------
-      # 4. Configure Kernel
-      # --------------------------------------------------
-
+      # 4. Configure AyhanOS Kernel
       - name: Configure AyhanOS Kernel
         shell: bash
         run: |
           set -Eeuo pipefail
 
-          KERNEL_SRC="${GITHUB_WORKSPACE}/${KERNEL_SRC}"
-          BUILD_DIR="${GITHUB_WORKSPACE}/${BUILD_DIR}"
-          CONFIG="${BUILD_DIR}/.config"
+          SOURCE="${GITHUB_WORKSPACE}/${KERNEL_SRC}"
+          BUILD="${GITHUB_WORKSPACE}/${BUILD_DIR}"
+          CONFIG="${BUILD}/.config"
 
-          mkdir -p "${BUILD_DIR}"
+          rm -rf "${BUILD}"
+          mkdir -p "${BUILD}"
 
-          make -C "${KERNEL_SRC}" \
-            O="${BUILD_DIR}" \
+          make -C "${SOURCE}" \
+            O="${BUILD}" \
             x86_64_defconfig
 
           config() {
-            "${KERNEL_SRC}/scripts/config" \
+            "${SOURCE}/scripts/config" \
               --file "${CONFIG}" "$@"
           }
 
@@ -139,7 +127,7 @@ jobs:
           config --enable CONFIG_MODULE_UNLOAD
           config --enable CONFIG_MODVERSIONS
 
-          # General security framework
+          # Security framework
           config --enable CONFIG_SECURITY
           config --enable CONFIG_SECURITYFS
           config --enable CONFIG_AUDIT
@@ -156,9 +144,14 @@ jobs:
           config --enable CONFIG_SECURITY_APPARMOR_BOOTPARAM
           config --enable CONFIG_SECURITY_APPARMOR_HASH
 
-          # BPF LSM
+          # BPF dependencies
+          config --enable CONFIG_PERF_EVENTS
           config --enable CONFIG_BPF
           config --enable CONFIG_BPF_SYSCALL
+          config --enable CONFIG_BPF_JIT
+          config --enable CONFIG_BPF_EVENTS
+
+          # BPF LSM
           config --enable CONFIG_BPF_LSM
 
           # LSM stacking
@@ -179,6 +172,7 @@ jobs:
           config --enable CONFIG_AMD_IOMMU
 
           # Vhost
+          config --enable CONFIG_VSOCKETS
           config --module CONFIG_VHOST
           config --module CONFIG_VHOST_NET
           config --module CONFIG_VHOST_VSOCK
@@ -207,25 +201,28 @@ jobs:
           config --enable CONFIG_DEVTMPFS
           config --enable CONFIG_DEVTMPFS_MOUNT
 
-          # Kernel diagnostics
+          # Diagnostics
           config --enable CONFIG_PRINTK
           config --enable CONFIG_MAGIC_SYSRQ
           config --enable CONFIG_IKCONFIG
           config --enable CONFIG_IKCONFIG_PROC
 
-          # Avoid unnecessary BTF build dependencies
+          # Debug information
           config --disable CONFIG_DEBUG_INFO_BTF
 
-          make -C "${KERNEL_SRC}" \
-            O="${BUILD_DIR}" \
+          # Resolve Kconfig dependencies
+          make -C "${SOURCE}" \
+            O="${BUILD}" \
             olddefconfig
 
           echo "Kernel configuration completed."
 
-      # --------------------------------------------------
-      # 5. Validate Kernel Configuration
-      # --------------------------------------------------
+          echo "BPF configuration after olddefconfig:"
+          grep -E \
+            'CONFIG_(PERF_EVENTS|BPF|BPF_SYSCALL|BPF_JIT|BPF_EVENTS|BPF_LSM)=' \
+            "${CONFIG}" || true
 
+      # 5. Validate Kernel Configuration
       - name: Validate Kernel Configuration
         shell: bash
         run: |
@@ -246,89 +243,95 @@ jobs:
             echo "OK: ${option}=${expected}"
           }
 
+          # Architecture
           require_config CONFIG_64BIT y
           require_config CONFIG_X86_64 y
+
+          # Modules
           require_config CONFIG_MODULES y
 
+          # Security
           require_config CONFIG_SECURITY y
           require_config CONFIG_SECURITY_SELINUX y
           require_config CONFIG_SECURITY_APPARMOR y
+
+          # BPF LSM dependencies
+          require_config CONFIG_PERF_EVENTS y
+          require_config CONFIG_BPF y
+          require_config CONFIG_BPF_SYSCALL y
+          require_config CONFIG_BPF_JIT y
+          require_config CONFIG_BPF_EVENTS y
           require_config CONFIG_BPF_LSM y
 
+          # KVM
           require_config CONFIG_KVM y
           require_config CONFIG_KVM_INTEL m
           require_config CONFIG_KVM_AMD m
 
+          # Vhost and Virtio
           require_config CONFIG_VHOST m
           require_config CONFIG_VHOST_NET m
+          require_config CONFIG_VHOST_VSOCK m
           require_config CONFIG_VIRTIO y
 
+          # LSM order
           grep -qx \
             'CONFIG_LSM="landlock,lockdown,yama,integrity,apparmor,selinux,bpf"' \
             "${CONFIG}"
 
-          echo "LSM stacking configuration verified."
+          echo "LSM configuration verified."
+          echo "All required configuration checks passed."
 
-      # --------------------------------------------------
       # 6. Build Kernel and Modules
-      # --------------------------------------------------
-
       - name: Build Kernel and Modules
         shell: bash
         run: |
           set -Eeuo pipefail
 
-          KERNEL_SRC="${GITHUB_WORKSPACE}/${KERNEL_SRC}"
-          BUILD_DIR="${GITHUB_WORKSPACE}/${BUILD_DIR}"
+          SOURCE="${GITHUB_WORKSPACE}/${KERNEL_SRC}"
+          BUILD="${GITHUB_WORKSPACE}/${BUILD_DIR}"
 
           JOBS="$(nproc)"
 
-          echo "Building Linux ${KERNEL_VERSION}"
-          echo "Parallel jobs: ${JOBS}"
+          echo "Linux version: ${KERNEL_VERSION}"
+          echo "Build jobs: ${JOBS}"
 
-          make -C "${KERNEL_SRC}" \
-            O="${BUILD_DIR}" \
+          make -C "${SOURCE}" \
+            O="${BUILD}" \
             -j"${JOBS}" \
             bzImage modules
 
-          test -s "${BUILD_DIR}/arch/x86/boot/bzImage"
-          test -s "${BUILD_DIR}/System.map"
+          test -s "${BUILD}/arch/x86/boot/bzImage"
+          test -s "${BUILD}/System.map"
 
           echo "Kernel compilation successful."
 
-      # --------------------------------------------------
       # 7. Install Kernel Modules
-      # --------------------------------------------------
-
       - name: Install Kernel Modules
         shell: bash
         run: |
           set -Eeuo pipefail
 
-          KERNEL_SRC="${GITHUB_WORKSPACE}/${KERNEL_SRC}"
-          BUILD_DIR="${GITHUB_WORKSPACE}/${BUILD_DIR}"
-
+          SOURCE="${GITHUB_WORKSPACE}/${KERNEL_SRC}"
+          BUILD="${GITHUB_WORKSPACE}/${BUILD_DIR}"
           MODULE_ROOT="${GITHUB_WORKSPACE}/out/modules-root"
 
           mkdir -p "${MODULE_ROOT}"
 
-          make -C "${KERNEL_SRC}" \
-            O="${BUILD_DIR}" \
+          make -C "${SOURCE}" \
+            O="${BUILD}" \
             INSTALL_MOD_PATH="${MODULE_ROOT}" \
             modules_install
 
-          MODULE_DIR="${MODULE_ROOT}/lib/modules"
+          test -d "${MODULE_ROOT}/lib/modules"
 
-          test -d "${MODULE_DIR}"
+          echo "Installed modules:"
+          find "${MODULE_ROOT}/lib/modules" \
+            -type f -name '*.ko*' | head -n 30
 
-          find "${MODULE_DIR}" -type f -name '*.ko*' | head -n 20
+          echo "Module installation successful."
 
-          echo "Kernel modules installed."
-
-      # --------------------------------------------------
-      # 8. Verify KVM and Virtualization Modules
-      # --------------------------------------------------
-
+      # 8. Verify Virtualization Modules
       - name: Verify Virtualization Modules
         shell: bash
         run: |
@@ -336,79 +339,59 @@ jobs:
 
           MODULE_ROOT="${GITHUB_WORKSPACE}/out/modules-root"
 
-          INTEL_MODULE="$(find "${MODULE_ROOT}" \
-            -type f -name 'kvm-intel.ko*' -print -quit)"
+          find_module() {
+            local name="$1"
+            local result
 
-          AMD_MODULE="$(find "${MODULE_ROOT}" \
-            -type f -name 'kvm-amd.ko*' -print -quit)"
+            result="$(find "${MODULE_ROOT}" \
+              -type f -name "${name}.ko*" -print -quit)"
 
-          VHOST_MODULE="$(find "${MODULE_ROOT}" \
-            -type f -name 'vhost.ko*' -print -quit)"
+            if [[ -z "${result}" ]]; then
+              echo "ERROR: ${name} module not found."
+              exit 1
+            fi
 
-          VHOST_NET_MODULE="$(find "${MODULE_ROOT}" \
-            -type f -name 'vhost_net.ko*' -print -quit)"
+            echo "FOUND: ${result}"
+          }
 
-          if [[ -z "${INTEL_MODULE}" ]]; then
-            echo "ERROR: KVM Intel module not found."
-            exit 1
-          fi
-
-          if [[ -z "${AMD_MODULE}" ]]; then
-            echo "ERROR: KVM AMD module not found."
-            exit 1
-          fi
-
-          if [[ -z "${VHOST_MODULE}" ]]; then
-            echo "ERROR: Vhost module not found."
-            exit 1
-          fi
-
-          if [[ -z "${VHOST_NET_MODULE}" ]]; then
-            echo "ERROR: Vhost Net module not found."
-            exit 1
-          fi
-
-          echo "Intel KVM: ${INTEL_MODULE}"
-          echo "AMD KVM: ${AMD_MODULE}"
-          echo "Vhost: ${VHOST_MODULE}"
-          echo "Vhost Net: ${VHOST_NET_MODULE}"
+          find_module kvm-intel
+          find_module kvm-amd
+          find_module vhost
+          find_module vhost_net
+          find_module vhost_vsock
 
           echo "Virtualization module verification successful."
 
-      # --------------------------------------------------
       # 9. Prepare Build Artifacts
-      # --------------------------------------------------
-
       - name: Prepare Build Artifacts
         shell: bash
         run: |
           set -Eeuo pipefail
 
-          KERNEL_SRC="${GITHUB_WORKSPACE}/${KERNEL_SRC}"
-          BUILD_DIR="${GITHUB_WORKSPACE}/${BUILD_DIR}"
-          ARTIFACT_DIR="${GITHUB_WORKSPACE}/${ARTIFACT_DIR}"
+          BUILD="${GITHUB_WORKSPACE}/${BUILD_DIR}"
+          ARTIFACTS="${GITHUB_WORKSPACE}/${ARTIFACT_DIR}"
           MODULE_ROOT="${GITHUB_WORKSPACE}/out/modules-root"
 
-          mkdir -p "${ARTIFACT_DIR}"
+          mkdir -p "${ARTIFACTS}"
 
-          cp "${BUILD_DIR}/arch/x86/boot/bzImage" \
-            "${ARTIFACT_DIR}/vmlinuz-ayhanos-v5"
+          cp "${BUILD}/arch/x86/boot/bzImage" \
+            "${ARTIFACTS}/vmlinuz-ayhanos-v5"
 
-          cp "${BUILD_DIR}/System.map" \
-            "${ARTIFACT_DIR}/System.map"
+          cp "${BUILD}/System.map" \
+            "${ARTIFACTS}/System.map"
 
-          cp "${BUILD_DIR}/.config" \
-            "${ARTIFACT_DIR}/kernel.config"
+          cp "${BUILD}/.config" \
+            "${ARTIFACTS}/kernel.config"
 
-          if [[ -f "${BUILD_DIR}/vmlinux" ]]; then
-            cp "${BUILD_DIR}/vmlinux" \
-              "${ARTIFACT_DIR}/vmlinux"
+          if [[ -f "${BUILD}/vmlinux" ]]; then
+            cp "${BUILD}/vmlinux" \
+              "${ARTIFACTS}/vmlinux"
           fi
 
-          tar -czf "${ARTIFACT_DIR}/kernel-modules.tar.gz" \
+          tar -czf "${ARTIFACTS}/kernel-modules.tar.gz" \
             -C "${MODULE_ROOT}" .
 
-          cat > "${ARTIFACT_DIR}/BUILD-INFO.txt" <<EOF
+          cat > "${ARTIFACTS}/BUILD-INFO.txt" <<EOF
           AyhanOS Kernel v5
           ============================
 
@@ -430,26 +413,24 @@ jobs:
           - Vhost
           - Virtio
 
-          Build:
+          Build Outputs:
           - bzImage
           - Kernel Modules
           - System.map
           - Kernel Configuration
+          - vmlinux (if generated)
 
-          QEMU Boot Test: Not included
-          Initramfs Test: Not included
+          QEMU Boot Test: Removed
+          Initramfs Test: Removed
 
-          Build Date (UTC): $(date -u '+%Y-%m-%d %H:%M:%S')
+          Build Date UTC: $(date -u '+%Y-%m-%d %H:%M:%S')
           Git Commit: ${GITHUB_SHA}
           EOF
 
           echo "Artifacts prepared:"
-          ls -lh "${ARTIFACT_DIR}"
+          ls -lh "${ARTIFACTS}"
 
-      # --------------------------------------------------
-      # 10. Upload Build Artifacts
-      # --------------------------------------------------
-
+      # 10. Upload Artifacts
       - name: Upload AyhanOS Kernel Artifacts
         uses: actions/upload-artifact@v4
         with:
@@ -459,16 +440,11 @@ jobs:
           compression-level: 6
           retention-days: 30
 
-      # --------------------------------------------------
       # 11. Commit and Push Linux Source
-      # --------------------------------------------------
-
       - name: Commit and Push Linux Source
         shell: bash
         run: |
           set -Eeuo pipefail
-
-          KERNEL_SRC="${KERNEL_SRC}"
 
           git config user.name "github-actions[bot]"
           git config user.email \
@@ -485,10 +461,7 @@ jobs:
             git push origin "HEAD:${GITHUB_REF_NAME}"
           fi
 
-      # --------------------------------------------------
       # 12. Build Summary
-      # --------------------------------------------------
-
       - name: Build Summary
         if: success()
         shell: bash
@@ -496,20 +469,21 @@ jobs:
           set -Eeuo pipefail
 
           echo "======================================"
-          echo "     AyhanOS Kernel v5"
-          echo "     BUILD SUCCESSFUL"
+          echo "       AyhanOS Kernel v5"
+          echo "       BUILD SUCCESSFUL"
           echo "======================================"
-          echo ""
+
           echo "Linux Version: ${KERNEL_VERSION}"
           echo "Architecture: x86-64"
-          echo "Security: SELinux + AppArmor"
+          echo "Security: SELinux + AppArmor + BPF LSM"
           echo "Virtualization: KVM + Vhost + Virtio"
-          echo ""
+
           echo "Kernel Build: SUCCESS"
           echo "Module Installation: SUCCESS"
           echo "Artifact Upload: SUCCESS"
           echo "Source Commit/Push: SUCCESS OR NO CHANGES"
-          echo ""
+
           echo "QEMU Test: REMOVED"
           echo "Initramfs Test: REMOVED"
+
           echo "======================================"
