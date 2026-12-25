@@ -1,29 +1,30 @@
-
-name: Build AyhanOS Ultimate Kernel v4 - SELinux + AppArmor
+name: Build AyhanOS Kernel v5 - x86-64 - SELinux + AppArmor
 
 on:
   workflow_dispatch:
   push:
     branches:
       - main
+    paths-ignore:
+      - 'src/**'
 
 permissions:
-  contents: read
+  contents: write
 
 concurrency:
-  group: ayhanos-kernel-${{ github.ref }}
+  group: ayhanos-kernel-v5-${{ github.ref }}
   cancel-in-progress: true
 
 jobs:
   build:
-    name: Build AyhanOS Linux 6.18.2
+    name: Build AyhanOS Linux 6.18.2 x86-64
     runs-on: ubuntu-22.04
     timeout-minutes: 180
 
     env:
       KVER: "6.18.2"
-      SRCDIR: "linux-6.18.2"
-      BASE: "https://distro.ibiblio.org/tinycorelinux/17.x/x86/release/src/kernel"
+      SRCDIR: "src/linux-6.18.2"
+      BASE: "https://distro.ibiblio.org/tinycorelinux/17.x/x86_64/release/src/kernel"
 
     steps:
 
@@ -31,8 +32,10 @@ jobs:
 
       - name: Checkout repository
         uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
 
-      # 2. Dependencies
+      # 2. Install dependencies
 
       - name: Install dependencies
         run: |
@@ -57,60 +60,93 @@ jobs:
             busybox-static \
             python3 \
             perl \
-            dwarves
+            dwarves \
+            git
 
-      # 3. Download source
+      # 3. Download kernel source into src/
 
-      - name: Fetch kernel source
+      - name: Fetch x86-64 kernel source
         run: |
           set -euo pipefail
+
+          mkdir -p src
 
           ARCHIVE="linux-${KVER}-patched.tar.xz"
           CONFIG="config-${KVER}-tinycore"
 
-          echo "Downloading kernel source..."
+          if [ ! -d "$SRCDIR" ]; then
 
-          wget \
-            --timeout=60 \
-            --tries=3 \
-            --progress=dot:giga \
-            -O "$ARCHIVE" \
-            "$BASE/$ARCHIVE"
+            echo "Downloading x86-64 kernel source..."
 
-          test -s "$ARCHIVE"
+            wget \
+              --timeout=60 \
+              --tries=3 \
+              --progress=dot:giga \
+              -O "$ARCHIVE" \
+              "$BASE/$ARCHIVE"
 
-          echo "Checking archive..."
-          xz -t "$ARCHIVE"
+            test -s "$ARCHIVE"
 
-          echo "Extracting source..."
-          tar -xf "$ARCHIVE"
+            echo "Checking archive..."
+            xz -t "$ARCHIVE"
 
-          test -d "$SRCDIR"
+            echo "Extracting source..."
+            tar -xf "$ARCHIVE"
 
-          echo "Downloading baseline configuration..."
+            test -d "linux-${KVER}"
+
+            mv "linux-${KVER}" "$SRCDIR"
+
+          else
+            echo "Using existing source in $SRCDIR"
+          fi
+
+          echo "Downloading baseline x86-64 configuration..."
 
           wget \
             --timeout=60 \
             --tries=3 \
             --progress=dot:giga \
             -O "$CONFIG" \
-            "$BASE/$SRCDIR/$CONFIG"
+            "$BASE/linux-${KVER}/$CONFIG"
 
           test -s "$CONFIG"
 
-          echo "Source preparation complete."
+          echo "Kernel source is ready."
 
-      # 4. Configure kernel
+      # 4. Publish source into main
+
+      - name: Commit kernel source to main
+        run: |
+          set -euo pipefail
+
+          git config user.name "github-actions[bot]"
+          git config user.email \
+            "41898282+github-actions[bot]@users.noreply.github.com"
+
+          git add "$SRCDIR"
+
+          if git diff --cached --quiet; then
+            echo "No source changes to commit."
+          else
+            git commit -m \
+              "Add AyhanOS Kernel v5 Linux 6.18.2 source"
+
+            git push origin HEAD:main
+          fi
+
+      # 5. Configure x86-64 kernel
 
       - name: Configure AyhanOS security and features
         working-directory: ${{ env.SRCDIR }}
         run: |
           set -euo pipefail
 
-          cp "../config-${KVER}-tinycore" .config
+          cp "../../config-${KVER}-tinycore" .config
 
-          echo "Loading baseline configuration..."
-          make olddefconfig
+          echo "Configuring x86-64..."
+
+          make ARCH=x86_64 olddefconfig
 
           # Security core
 
@@ -131,13 +167,11 @@ jobs:
           scripts/config --enable CONFIG_SECURITY_SELINUX_DEVELOP
           scripts/config --enable CONFIG_SECURITY_SELINUX_AVC_STATS
 
-          # Default LSM selection
-          # Modern Kconfig uses a boolean choice symbol.
+          # Default security
 
           scripts/config --enable CONFIG_DEFAULT_SECURITY_APPARMOR
 
-          # Ordered LSM list.
-          # Capability is included automatically by the kernel.
+          # LSM ordering
 
           scripts/config --set-str CONFIG_LSM \
             "lockdown,yama,apparmor,selinux,bpf"
@@ -238,36 +272,33 @@ jobs:
           scripts/config --enable CONFIG_SND
           scripts/config --enable CONFIG_SND_PCM
 
-          echo "Resolving Kconfig dependencies..."
+          # Resolve dependencies
 
-          make olddefconfig
+          make ARCH=x86_64 olddefconfig
 
-          # Verify actual Kconfig output.
-          # Do not check CONFIG_DEFAULT_SECURITY as a string.
+          echo "========== ARCHITECTURE =========="
 
-          echo
+          grep -E '^(CONFIG_64BIT|CONFIG_X86_64)=' .config
+
           echo "========== SECURITY CONFIG =========="
 
           grep -E \
             '^(CONFIG_SECURITY|CONFIG_SECURITYFS|CONFIG_AUDIT|CONFIG_DEFAULT_SECURITY|CONFIG_LSM)' \
             .config || true
 
-          echo
-          echo "========== REQUIRED OPTIONS =========="
-
           FAILED=0
 
           check_y() {
-            SYMBOL="$1"
-
-            if grep -qx "${SYMBOL}=y" .config; then
-              echo "[OK] $SYMBOL"
+            if grep -qx "$1=y" .config; then
+              echo "[OK] $1"
             else
-              echo "[FAILED] $SYMBOL"
+              echo "[FAILED] $1"
               FAILED=1
             fi
           }
 
+          check_y CONFIG_64BIT
+          check_y CONFIG_X86_64
           check_y CONFIG_SECURITY
           check_y CONFIG_SECURITYFS
           check_y CONFIG_AUDIT
@@ -282,42 +313,40 @@ jobs:
             echo "[FAILED] CONFIG_LSM"
             grep '^CONFIG_LSM=' .config || true
             FAILED=1
-          else
-            echo "[OK] CONFIG_LSM"
           fi
 
           if [ "$FAILED" -ne 0 ]; then
-            echo "::error::Kernel security configuration validation failed."
+            echo "::error::Kernel configuration validation failed."
             exit 1
           fi
 
-          echo
-          echo "All mandatory security options are enabled."
+          mkdir -p ../../out
+          cp .config ../../out/kernel.config
 
-          mkdir -p ../out
-          cp .config ../out/kernel.config
+          echo "x86-64 configuration validated."
 
-      # 5. Build kernel
+      # 6. Compile kernel
 
-      - name: Compile kernel
+      - name: Compile AyhanOS Kernel v5 x86-64
         working-directory: ${{ env.SRCDIR }}
         run: |
           set -euo pipefail
 
           JOBS="$(nproc)"
 
-          echo "Building with $JOBS jobs..."
+          echo "Architecture: x86-64"
+          echo "Compiler jobs: $JOBS"
 
-          make -j"$JOBS" bzImage modules
+          make ARCH=x86_64 -j"$JOBS" bzImage modules
 
           test -s arch/x86/boot/bzImage
 
           cp arch/x86/boot/bzImage \
-            ../out/vmlinuz-ayhanos-ultimate
+            ../../out/vmlinuz-ayhanos-kernel-v5-x86_64
 
           echo "Kernel compilation successful."
 
-      # 6. Create test initramfs
+      # 7. Create test initramfs
 
       - name: Create test initramfs
         run: |
@@ -346,7 +375,7 @@ jobs:
           BB=/bin/busybox
 
           echo "======================================"
-          echo " AyhanOS Kernel Security Test"
+          echo " AyhanOS Kernel v5 x86-64 Test"
           echo "======================================"
 
           $BB mount -t proc proc /proc
@@ -361,8 +390,7 @@ jobs:
           echo "[2] Active LSM list..."
 
           if [ -r /sys/kernel/security/lsm ]; then
-            LSM_LIST="$($BB cat /sys/kernel/security/lsm)"
-            echo "$LSM_LIST"
+            $BB cat /sys/kernel/security/lsm
           else
             echo "ERROR: LSM list unavailable"
             $BB poweroff -f
@@ -380,7 +408,6 @@ jobs:
             /sys/fs/selinux
 
           if [ -r /sys/fs/selinux/enforce ]; then
-            echo -n "SELinux enforce: "
             $BB cat /sys/fs/selinux/enforce
           else
             echo "SELinux interface unavailable"
@@ -413,17 +440,17 @@ jobs:
 
           test -s "$GITHUB_WORKSPACE/out/initramfs.cpio.xz"
 
-      # 7. QEMU boot test
+      # 8. QEMU boot test
 
-      - name: Test kernel using QEMU TCG
+      - name: Test x86-64 kernel using QEMU
         run: |
           set -euo pipefail
 
-          KERNEL="$GITHUB_WORKSPACE/out/vmlinuz-ayhanos-ultimate"
+          KERNEL="$GITHUB_WORKSPACE/out/vmlinuz-ayhanos-kernel-v5-x86_64"
           INITRAMFS="$GITHUB_WORKSPACE/out/initramfs.cpio.xz"
           LOG="$GITHUB_WORKSPACE/out/serial.log"
 
-          echo "Starting QEMU..."
+          echo "Starting x86-64 QEMU test..."
 
           set +e
 
@@ -452,39 +479,36 @@ jobs:
             exit 1
           fi
 
-          echo "Checking boot completion..."
-
           if ! grep -q \
             "AYHANOS_KERNEL_BOOT_TEST_COMPLETE" "$LOG"; then
+
             echo "::error::Boot test did not complete."
             tail -n 100 "$LOG"
             exit 1
           fi
 
-          echo "Checking active LSMs..."
-
           LSM_LINE="$(grep -E 'capability,.*apparmor.*selinux|apparmor.*selinux' "$LOG" | head -n 1 || true)"
 
           if [ -z "$LSM_LINE" ]; then
-            echo "::error::AppArmor and SELinux were not both detected."
+            echo "::error::Both AppArmor and SELinux were not detected."
             tail -n 100 "$LOG"
             exit 1
           fi
 
-          echo "Active LSM verification:"
+          echo "Active LSM:"
           echo "$LSM_LINE"
 
-          echo "QEMU kernel test passed."
+          echo "QEMU x86-64 boot test passed."
 
-      # 8. Upload artifacts
+      # 9. Upload artifacts
 
-      - name: Upload kernel artifacts
+      - name: Upload AyhanOS Kernel v5 artifacts
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: AyhanOS-Ultimate-Kernel-v4
+          name: AyhanOS-Kernel-v5-x86_64
           path: |
-            out/vmlinuz-ayhanos-ultimate
+            out/vmlinuz-ayhanos-kernel-v5-x86_64
             out/initramfs.cpio.xz
             out/kernel.config
             out/serial.log
