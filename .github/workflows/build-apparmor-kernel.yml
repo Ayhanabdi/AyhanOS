@@ -1,42 +1,53 @@
 
-name: Build AyhanOS Kernel v5 - Linux 6.18.2
+name: AyhanOS Ultimate Kernel 6.18.2
 
 on:
   workflow_dispatch:
   push:
     branches:
       - main
+    paths:
+      - "kernel.config"
+      - "patches/**"
+      - ".github/workflows/ayhanos-kernel.yml"
 
 permissions:
   contents: write
 
 concurrency:
-  group: ayhanos-kernel-v5-${{ github.ref }}
+  group: ayhanos-kernel-${{ github.ref }}
   cancel-in-progress: true
-
-env:
-  KERNEL_VERSION: "6.18.2"
-  KERNEL_SRC: "src/linux-6.18.2"
-  BUILD_DIR: "out/kernel-build"
-  ARTIFACT_DIR: "out/ayhanos-artifacts"
 
 jobs:
   build:
-    name: Build AyhanOS Linux Kernel 6.18.2
+    name: AyhanOS Kernel Build
     runs-on: ubuntu-24.04
-    timeout-minutes: 180
+    timeout-minutes: 240
+
+    env:
+      ARCH: x86_64
+      KERNEL_VERSION: "6.18.2"
+      SOURCE: ${{ runner.temp }}/linux-source
+      BUILD: ${{ runner.temp }}/kernel-build
+      OUTPUT: ${{ runner.temp }}/ayhanos-output
+      CONFIG_FILE: kernel.config
 
     steps:
 
-      # 1. Checkout Repository
-      - name: Checkout Repository
+      # ==========================================
+      # 1. Checkout AyhanOS
+      # ==========================================
+
+      - name: Checkout AyhanOS
         uses: actions/checkout@v4
         with:
           fetch-depth: 0
 
-      # 2. Install Build Dependencies
-      - name: Install Build Dependencies
-        shell: bash
+      # ==========================================
+      # 2. Install dependencies
+      # ==========================================
+
+      - name: Install build dependencies
         run: |
           set -Eeuo pipefail
 
@@ -47,443 +58,476 @@ jobs:
             bc \
             bison \
             flex \
+            git \
+            curl \
+            wget \
+            rsync \
+            cpio \
+            perl \
+            python3 \
+            python3-dev \
             libssl-dev \
             libelf-dev \
             libncurses-dev \
-            rsync \
-            curl \
-            git \
-            xz-utils \
-            zstd \
+            libudev-dev \
+            libpci-dev \
+            libiberty-dev \
             dwarves \
-            python3
+            zstd \
+            xz-utils \
+            gzip \
+            tar \
+            pahole
 
-      # 3. Prepare Linux Kernel Source
-      - name: Prepare Linux Kernel Source
-        shell: bash
+      # ==========================================
+      # 3. Download exact kernel version
+      # ==========================================
+
+      - name: Download Linux 6.18.2
         run: |
           set -Eeuo pipefail
 
-          SOURCE="${GITHUB_WORKSPACE}/${KERNEL_SRC}"
+          git clone \
+            --depth 1 \
+            --branch "v${KERNEL_VERSION}" \
+            https://git.kernel.org/pub/scm/linux/kernel/git/stable/linux.git \
+            "$SOURCE"
 
-          mkdir -p "$(dirname "${SOURCE}")"
+          cd "$SOURCE"
 
-          if [[ -d "${SOURCE}" ]]; then
-            echo "Using existing Linux kernel source."
+          test "$(make -s kernelversion)" = "$KERNEL_VERSION"
 
-            if [[ ! -f "${SOURCE}/Makefile" ]]; then
-              echo "ERROR: Kernel source directory is incomplete."
+          echo "Kernel source:"
+          git log -1 --oneline
+
+      # ==========================================
+      # 4. Verify source integrity and recover
+      # ==========================================
+
+      - name: Verify and recover kernel source
+        run: |
+          set -Eeuo pipefail
+
+          cd "$SOURCE"
+
+          REPORT="$OUTPUT/config/source-integrity-report.txt"
+          mkdir -p "$OUTPUT/config"
+
+          {
+            echo "AyhanOS Source Integrity Report"
+            echo "Kernel: $KERNEL_VERSION"
+            echo "Commit: $(git rev-parse HEAD)"
+            echo ""
+          } > "$REPORT"
+
+          echo "Checking tracked files..."
+
+          MISSING=0
+
+          while IFS= read -r -d '' file; do
+
+            if [[ ! -f "$file" ]]; then
+
+              echo "MISSING: $file"
+              echo "RECOVERY: $file" >> "$REPORT"
+
+              git checkout HEAD -- "$file"
+
+              if [[ ! -f "$file" ]]; then
+                echo "ERROR: Recovery failed: $file"
+                exit 1
+              fi
+
+              echo "RESTORED: $file"
+            fi
+
+          done < <(git ls-files -z)
+
+          echo "Checking Git object integrity..."
+
+          git fsck --full
+
+          echo "Checking critical directories..."
+
+          REQUIRED_DIRS=(
+            arch
+            block
+            certs
+            crypto
+            Documentation
+            drivers
+            fs
+            include
+            init
+            io_uring
+            ipc
+            kernel
+            lib
+            mm
+            net
+            rust
+            scripts
+            security
+            sound
+            tools
+            usr
+            virt
+          )
+
+          for dir in "${REQUIRED_DIRS[@]}"; do
+            if [[ ! -d "$dir" ]]; then
+              echo "ERROR: Missing directory: $dir"
               exit 1
             fi
-          else
-            echo "Downloading Linux ${KERNEL_VERSION}..."
+          done
 
-            mkdir -p "${SOURCE}"
+          echo "Checking critical files..."
 
-            curl -fL --retry 5 --retry-delay 3 \
-              "https://cdn.kernel.org/pub/linux/kernel/v6.x/linux-${KERNEL_VERSION}.tar.xz" \
-              -o /tmp/linux-kernel.tar.xz
+          REQUIRED_FILES=(
+            Makefile
+            Kconfig
+            Kbuild
+            COPYING
+            CREDITS
+            MAINTAINERS
+            README
+            fs/exec.c
+            fs/binfmt_elf.c
+            fs/binfmt_script.c
+            include/linux/binfmts.h
+            init/main.c
+            security/Kconfig
+            security/Makefile
+            arch/x86/Kconfig
+            arch/x86/Makefile
+            scripts/config
+          )
 
-            tar -xJf /tmp/linux-kernel.tar.xz \
-              --strip-components=1 \
-              -C "${SOURCE}"
-          fi
+          for file in "${REQUIRED_FILES[@]}"; do
+            if [[ ! -s "$file" ]]; then
+              echo "ERROR: Missing or empty: $file"
+              exit 1
+            fi
+          done
 
-          test -f "${SOURCE}/Makefile"
-          test -f "${SOURCE}/scripts/config"
+          FILE_COUNT="$(
+            git ls-files | wc -l
+          )"
 
-          chmod +x "${SOURCE}/scripts/config"
+          {
+            echo "Tracked files: $FILE_COUNT"
+            echo "Source integrity: PASSED"
+          } >> "$REPORT"
 
-          echo "Linux source is ready."
+          echo "Source integrity passed."
 
-      # 4. Configure AyhanOS Kernel
-      - name: Configure AyhanOS Kernel
-        shell: bash
+      # ==========================================
+      # 5. Apply verified exec security patch
+      # ==========================================
+
+      - name: Apply exec security patch
+        env:
+          EXEC_PATCH_SHA256: ${{ vars.EXEC_PATCH_SHA256 }}
         run: |
           set -Eeuo pipefail
 
-          SOURCE="${GITHUB_WORKSPACE}/${KERNEL_SRC}"
-          BUILD="${GITHUB_WORKSPACE}/${BUILD_DIR}"
-          CONFIG="${BUILD}/.config"
+          PATCH="patches/exec-fix.patch"
 
-          rm -rf "${BUILD}"
-          mkdir -p "${BUILD}"
+          if [[ ! -s "$PATCH" ]]; then
+            echo "ERROR: Missing verified exec patch."
+            echo "Add patches/exec-fix.patch to AyhanOS."
+            exit 1
+          fi
 
-          make -C "${SOURCE}" \
-            O="${BUILD}" \
-            x86_64_defconfig
+          if [[ -z "$EXEC_PATCH_SHA256" ]]; then
+            echo "ERROR: EXEC_PATCH_SHA256 repository variable is required."
+            exit 1
+          fi
 
-          config() {
-            "${SOURCE}/scripts/config" \
-              --file "${CONFIG}" "$@"
-          }
+          ACTUAL_SHA256="$(sha256sum "$PATCH" | awk '{print $1}')"
 
-          # Architecture
-          config --enable CONFIG_64BIT
-          config --enable CONFIG_X86_64
+          if [[ "$ACTUAL_SHA256" != "$EXEC_PATCH_SHA256" ]]; then
+            echo "ERROR: Patch SHA256 mismatch."
+            exit 1
+          fi
 
-          # Kernel modules
-          config --enable CONFIG_MODULES
-          config --enable CONFIG_MODULE_UNLOAD
-          config --enable CONFIG_MODVERSIONS
+          cd "$SOURCE"
 
-          # Security framework
-          config --enable CONFIG_SECURITY
-          config --enable CONFIG_SECURITYFS
-          config --enable CONFIG_AUDIT
-          config --enable CONFIG_AUDITSYSCALL
-          config --enable CONFIG_SECURITY_NETWORK
+          git apply --check "$GITHUB_WORKSPACE/$PATCH"
 
-          # SELinux
-          config --enable CONFIG_SECURITY_SELINUX
-          config --enable CONFIG_SECURITY_SELINUX_BOOTPARAM
-          config --enable CONFIG_SECURITY_SELINUX_DEVELOP
+          git apply "$GITHUB_WORKSPACE/$PATCH"
 
-          # AppArmor
-          config --enable CONFIG_SECURITY_APPARMOR
-          config --enable CONFIG_SECURITY_APPARMOR_BOOTPARAM
-          config --enable CONFIG_SECURITY_APPARMOR_HASH
+          if ! git diff -- fs/exec.c | grep -q '^+'; then
+            echo "ERROR: Patch did not modify fs/exec.c."
+            exit 1
+          fi
 
-          # BPF dependencies
-          config --enable CONFIG_PERF_EVENTS
-          config --enable CONFIG_BPF
-          config --enable CONFIG_BPF_SYSCALL
-          config --enable CONFIG_BPF_JIT
-          config --enable CONFIG_BPF_EVENTS
+          echo "Verified exec patch applied."
 
-          # BPF LSM
-          config --enable CONFIG_BPF_LSM
+      # ==========================================
+      # 6. Prepare build directories
+      # ==========================================
 
-          # LSM stacking
-          config --set-str CONFIG_LSM \
-            "landlock,lockdown,yama,integrity,apparmor,selinux,bpf"
+      - name: Prepare build
+        run: |
+          set -Eeuo pipefail
 
-          # Virtualization
-          config --enable CONFIG_VIRTUALIZATION
-          config --enable CONFIG_KVM
-          config --module CONFIG_KVM_INTEL
-          config --module CONFIG_KVM_AMD
-          config --enable CONFIG_KVM_GUEST
-          config --enable CONFIG_PARAVIRT
+          mkdir -p "$BUILD"
+          mkdir -p "$OUTPUT/config"
+          mkdir -p "$OUTPUT/artifacts"
+          mkdir -p "$OUTPUT/source"
 
-          # IOMMU
-          config --enable CONFIG_IOMMU_SUPPORT
-          config --enable CONFIG_INTEL_IOMMU
-          config --enable CONFIG_AMD_IOMMU
+          test -s "$CONFIG_FILE"
 
-          # Vhost
-          config --enable CONFIG_VSOCKETS
-          config --module CONFIG_VHOST
-          config --module CONFIG_VHOST_NET
-          config --module CONFIG_VHOST_VSOCK
+          cp "$CONFIG_FILE" "$BUILD/.config"
 
-          # Virtio
-          config --enable CONFIG_VIRTIO
-          config --module CONFIG_VIRTIO_PCI
-          config --module CONFIG_VIRTIO_BLK
-          config --module CONFIG_VIRTIO_NET
-          config --module CONFIG_VIRTIO_CONSOLE
-          config --module CONFIG_VIRTIO_BALLOON
-          config --module CONFIG_VIRTIO_INPUT
-          config --module CONFIG_VIRTIO_MMIO
+      # ==========================================
+      # 7. Configure kernel
+      # ==========================================
 
-          # Networking
-          config --enable CONFIG_NET
-          config --enable CONFIG_INET
-          config --enable CONFIG_IPV6
-          config --enable CONFIG_NETFILTER
+      - name: Configure AyhanOS
+        run: |
+          set -Eeuo pipefail
 
-          # Filesystems
-          config --enable CONFIG_EXT4_FS
-          config --enable CONFIG_TMPFS
-          config --enable CONFIG_PROC_FS
-          config --enable CONFIG_SYSFS
-          config --enable CONFIG_DEVTMPFS
-          config --enable CONFIG_DEVTMPFS_MOUNT
+          cd "$SOURCE"
 
-          # Diagnostics
-          config --enable CONFIG_PRINTK
-          config --enable CONFIG_MAGIC_SYSRQ
-          config --enable CONFIG_IKCONFIG
-          config --enable CONFIG_IKCONFIG_PROC
+          scripts/config --file "$BUILD/.config" \
+            --enable 64BIT \
+            --enable X86_64 \
+            --enable SECURITY \
+            --enable SECURITY_SELINUX \
+            --enable SECURITY_APPARMOR \
+            --enable BPF \
+            --enable BPF_SYSCALL \
+            --enable BPF_JIT \
+            --enable BPF_EVENTS \
+            --enable BPF_LSM \
+            --enable EXT4_FS \
+            --enable SCSI \
+            --enable BLK_DEV_SD \
+            --enable ATA \
+            --enable SATA_AHCI
 
-          # Debug information
-          config --disable CONFIG_DEBUG_INFO_BTF
-
-          # Resolve Kconfig dependencies
-          make -C "${SOURCE}" \
-            O="${BUILD}" \
+          make \
+            O="$BUILD" \
+            ARCH=x86_64 \
             olddefconfig
 
-          echo "Kernel configuration completed."
+          echo "Converting modular options..."
 
-          echo "BPF configuration after olddefconfig:"
-          grep -E \
-            'CONFIG_(PERF_EVENTS|BPF|BPF_SYSCALL|BPF_JIT|BPF_EVENTS|BPF_LSM)=' \
-            "${CONFIG}" || true
+          make \
+            O="$BUILD" \
+            ARCH=x86_64 \
+            mod2yesconfig
 
-      # 5. Validate Kernel Configuration
-      - name: Validate Kernel Configuration
-        shell: bash
+          scripts/config --file "$BUILD/.config" \
+            --disable MODULES
+
+          make \
+            O="$BUILD" \
+            ARCH=x86_64 \
+            olddefconfig
+
+      # ==========================================
+      # 8. Validate configuration
+      # ==========================================
+
+      - name: Validate kernel configuration
         run: |
           set -Eeuo pipefail
 
-          CONFIG="${GITHUB_WORKSPACE}/${BUILD_DIR}/.config"
+          CONFIG="$BUILD/.config"
 
-          require_config() {
-            local option="$1"
-            local expected="$2"
+          echo "Checking CONFIG=m..."
 
-            if ! grep -qx "${option}=${expected}" "${CONFIG}"; then
-              echo "ERROR: ${option} is not ${expected}"
-              grep -E "^${option}=" "${CONFIG}" || true
-              exit 1
-            fi
-
-            echo "OK: ${option}=${expected}"
-          }
-
-          # Architecture
-          require_config CONFIG_64BIT y
-          require_config CONFIG_X86_64 y
-
-          # Modules
-          require_config CONFIG_MODULES y
-
-          # Security
-          require_config CONFIG_SECURITY y
-          require_config CONFIG_SECURITY_SELINUX y
-          require_config CONFIG_SECURITY_APPARMOR y
-
-          # BPF LSM dependencies
-          require_config CONFIG_PERF_EVENTS y
-          require_config CONFIG_BPF y
-          require_config CONFIG_BPF_SYSCALL y
-          require_config CONFIG_BPF_JIT y
-          require_config CONFIG_BPF_EVENTS y
-          require_config CONFIG_BPF_LSM y
-
-          # KVM
-          require_config CONFIG_KVM y
-          require_config CONFIG_KVM_INTEL m
-          require_config CONFIG_KVM_AMD m
-
-          # Vhost and Virtio
-          require_config CONFIG_VHOST m
-          require_config CONFIG_VHOST_NET m
-          require_config CONFIG_VHOST_VSOCK m
-          require_config CONFIG_VIRTIO y
-
-          # LSM order
-          grep -qx \
-            'CONFIG_LSM="landlock,lockdown,yama,integrity,apparmor,selinux,bpf"' \
-            "${CONFIG}"
-
-          echo "LSM configuration verified."
-          echo "All required configuration checks passed."
-
-      # 6. Build Kernel and Modules
-      - name: Build Kernel and Modules
-        shell: bash
-        run: |
-          set -Eeuo pipefail
-
-          SOURCE="${GITHUB_WORKSPACE}/${KERNEL_SRC}"
-          BUILD="${GITHUB_WORKSPACE}/${BUILD_DIR}"
-
-          JOBS="$(nproc)"
-
-          echo "Linux version: ${KERNEL_VERSION}"
-          echo "Build jobs: ${JOBS}"
-
-          make -C "${SOURCE}" \
-            O="${BUILD}" \
-            -j"${JOBS}" \
-            bzImage modules
-
-          test -s "${BUILD}/arch/x86/boot/bzImage"
-          test -s "${BUILD}/System.map"
-
-          echo "Kernel compilation successful."
-
-      # 7. Install Kernel Modules
-      - name: Install Kernel Modules
-        shell: bash
-        run: |
-          set -Eeuo pipefail
-
-          SOURCE="${GITHUB_WORKSPACE}/${KERNEL_SRC}"
-          BUILD="${GITHUB_WORKSPACE}/${BUILD_DIR}"
-          MODULE_ROOT="${GITHUB_WORKSPACE}/out/modules-root"
-
-          mkdir -p "${MODULE_ROOT}"
-
-          make -C "${SOURCE}" \
-            O="${BUILD}" \
-            INSTALL_MOD_PATH="${MODULE_ROOT}" \
-            modules_install
-
-          test -d "${MODULE_ROOT}/lib/modules"
-
-          echo "Installed modules:"
-          find "${MODULE_ROOT}/lib/modules" \
-            -type f -name '*.ko*' | head -n 30
-
-          echo "Module installation successful."
-
-      # 8. Verify Virtualization Modules
-      - name: Verify Virtualization Modules
-        shell: bash
-        run: |
-          set -Eeuo pipefail
-
-          MODULE_ROOT="${GITHUB_WORKSPACE}/out/modules-root"
-
-          find_module() {
-            local name="$1"
-            local result
-
-            result="$(find "${MODULE_ROOT}" \
-              -type f -name "${name}.ko*" -print -quit)"
-
-            if [[ -z "${result}" ]]; then
-              echo "ERROR: ${name} module not found."
-              exit 1
-            fi
-
-            echo "FOUND: ${result}"
-          }
-
-          find_module kvm-intel
-          find_module kvm-amd
-          find_module vhost
-          find_module vhost_net
-          find_module vhost_vsock
-
-          echo "Virtualization module verification successful."
-
-      # 9. Prepare Build Artifacts
-      - name: Prepare Build Artifacts
-        shell: bash
-        run: |
-          set -Eeuo pipefail
-
-          BUILD="${GITHUB_WORKSPACE}/${BUILD_DIR}"
-          ARTIFACTS="${GITHUB_WORKSPACE}/${ARTIFACT_DIR}"
-          MODULE_ROOT="${GITHUB_WORKSPACE}/out/modules-root"
-
-          mkdir -p "${ARTIFACTS}"
-
-          cp "${BUILD}/arch/x86/boot/bzImage" \
-            "${ARTIFACTS}/vmlinuz-ayhanos-v5"
-
-          cp "${BUILD}/System.map" \
-            "${ARTIFACTS}/System.map"
-
-          cp "${BUILD}/.config" \
-            "${ARTIFACTS}/kernel.config"
-
-          if [[ -f "${BUILD}/vmlinux" ]]; then
-            cp "${BUILD}/vmlinux" \
-              "${ARTIFACTS}/vmlinux"
+          if grep -Eq '^CONFIG_[A-Za-z0-9_]+=m$' "$CONFIG"; then
+            grep -E '^CONFIG_[A-Za-z0-9_]+=m$' "$CONFIG"
+            echo "ERROR: Modular options remain."
+            exit 1
           fi
 
-          tar -czf "${ARTIFACTS}/kernel-modules.tar.gz" \
-            -C "${MODULE_ROOT}" .
+          if ! grep -q '^# CONFIG_MODULES is not set$' "$CONFIG"; then
+            echo "ERROR: CONFIG_MODULES is not disabled."
+            exit 1
+          fi
 
-          cat > "${ARTIFACTS}/BUILD-INFO.txt" <<EOF
-          AyhanOS Kernel v5
-          ============================
+          REQUIRED=(
+            CONFIG_64BIT=y
+            CONFIG_X86_64=y
+            CONFIG_SECURITY=y
+            CONFIG_SECURITY_SELINUX=y
+            CONFIG_SECURITY_APPARMOR=y
+            CONFIG_BPF=y
+            CONFIG_BPF_SYSCALL=y
+            CONFIG_BPF_LSM=y
+            CONFIG_EXT4_FS=y
+            CONFIG_SCSI=y
+            CONFIG_BLK_DEV_SD=y
+            CONFIG_ATA=y
+            CONFIG_SATA_AHCI=y
+          )
 
-          Kernel Version: Linux ${KERNEL_VERSION}
-          Architecture: x86-64
-          Build System: GitHub Actions
-          Runner: Ubuntu 24.04
+          for item in "${REQUIRED[@]}"; do
+            if ! grep -Fxq "$item" "$CONFIG"; then
+              echo "ERROR: Required setting unavailable: $item"
+              exit 1
+            fi
 
-          Security:
-          - SELinux
-          - AppArmor
-          - BPF LSM
-          - LSM Stacking
+            echo "OK: $item"
+          done
 
-          Virtualization:
-          - KVM
-          - KVM Intel
-          - KVM AMD
-          - Vhost
-          - Virtio
+          COUNT="$(
+            grep -Ec '^CONFIG_[A-Za-z0-9_]+=m$' "$CONFIG" || true
+          )"
 
-          Build Outputs:
-          - bzImage
-          - Kernel Modules
-          - System.map
-          - Kernel Configuration
-          - vmlinux (if generated)
+          test "$COUNT" -eq 0
 
-          QEMU Boot Test: Removed
-          Initramfs Test: Removed
+          cp "$CONFIG" "$OUTPUT/config/kernel.config"
 
-          Build Date UTC: $(date -u '+%Y-%m-%d %H:%M:%S')
-          Git Commit: ${GITHUB_SHA}
-          EOF
+          echo "No modular options remain."
 
-          echo "Artifacts prepared:"
-          ls -lh "${ARTIFACTS}"
+      # ==========================================
+      # 9. Build kernel
+      # ==========================================
 
-      # 10. Upload Artifacts
-      - name: Upload AyhanOS Kernel Artifacts
+      - name: Compile AyhanOS kernel
+        run: |
+          set -Eeuo pipefail
+
+          cd "$SOURCE"
+
+          make \
+            O="$BUILD" \
+            ARCH=x86_64 \
+            -j2 \
+            bzImage \
+            vmlinux
+
+          test -s "$BUILD/arch/x86/boot/bzImage"
+          test -s "$BUILD/vmlinux"
+          test -s "$BUILD/System.map"
+
+      # ==========================================
+      # 10. Collect artifacts
+      # ==========================================
+
+      - name: Collect kernel files
+        run: |
+          set -Eeuo pipefail
+
+          cp "$BUILD/arch/x86/boot/bzImage" \
+            "$OUTPUT/artifacts/vmlinuz-ayhanos"
+
+          cp "$BUILD/vmlinux" \
+            "$OUTPUT/artifacts/vmlinux"
+
+          cp "$BUILD/System.map" \
+            "$OUTPUT/artifacts/System.map"
+
+          cp "$BUILD/.config" \
+            "$OUTPUT/config/kernel.config"
+
+      # ==========================================
+      # 11. Package complete source
+      # ==========================================
+
+      - name: Package complete kernel source
+        run: |
+          set -Eeuo pipefail
+
+          tar \
+            --exclude=.git \
+            -czf "$OUTPUT/source/ayhanos-linux-6.18.2-source.tar.gz" \
+            -C "$SOURCE" .
+
+          test -s "$OUTPUT/source/ayhanos-linux-6.18.2-source.tar.gz"
+
+      # ==========================================
+      # 12. Generate build report
+      # ==========================================
+
+      - name: Generate build report
+        run: |
+          set -Eeuo pipefail
+
+          {
+            echo "Project: AyhanOS"
+            echo "Kernel: Linux $KERNEL_VERSION"
+            echo "Architecture: x86_64"
+            echo "Loadable modules: Disabled"
+            echo "SELinux: Enabled"
+            echo "AppArmor: Enabled"
+            echo "BPF LSM: Enabled"
+            echo "Exec patch: Applied and SHA256 verified"
+            echo "Source commit: $(git -C "$SOURCE" rev-parse HEAD)"
+            echo "Build date: $(date -u)"
+            echo "Remaining CONFIG=m:"
+            grep -Ec '^CONFIG_[A-Za-z0-9_]+=m$' "$BUILD/.config" || true
+            echo ""
+            echo "Compiler:"
+            gcc --version | head -n 1
+            echo ""
+            echo "Configuration SHA256:"
+            sha256sum "$BUILD/.config"
+          } > "$OUTPUT/config/BUILD-INFO.txt"
+
+          cat "$OUTPUT/config/BUILD-INFO.txt"
+
+      # ==========================================
+      # 13. Upload workflow artifacts
+      # ==========================================
+
+      - name: Upload build artifacts
         uses: actions/upload-artifact@v4
         with:
-          name: ayhanos-kernel-v5-linux-${{ env.KERNEL_VERSION }}
-          path: out/ayhanos-artifacts/
+          name: AyhanOS-Kernel-${{ github.run_number }}
+          path: ${{ runner.temp }}/ayhanos-output/
           if-no-files-found: error
-          compression-level: 6
           retention-days: 30
 
-      # 11. Commit and Push Linux Source
-      - name: Commit and Push Linux Source
-        shell: bash
-        run: |
-          set -Eeuo pipefail
+      # ==========================================
+      # 14. Publish GitHub release
+      # ==========================================
 
-          git config user.name "github-actions[bot]"
-          git config user.email \
-            "41898282+github-actions[bot]@users.noreply.github.com"
+      - name: Publish AyhanOS Release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ayhanos-kernel-${{ github.run_id }}-${{ github.run_attempt }}
+          name: AyhanOS Kernel 6.18.2
+          draft: false
+          prerelease: true
+          fail_on_unmatched_files: true
+          make_latest: false
 
-          git add -A -- "${KERNEL_SRC}"
+          files: |
+            ${{ runner.temp }}/ayhanos-output/source/ayhanos-linux-6.18.2-source.tar.gz
+            ${{ runner.temp }}/ayhanos-output/artifacts/vmlinuz-ayhanos
+            ${{ runner.temp }}/ayhanos-output/artifacts/vmlinux
+            ${{ runner.temp }}/ayhanos-output/artifacts/System.map
+            ${{ runner.temp }}/ayhanos-output/config/kernel.config
+            ${{ runner.temp }}/ayhanos-output/config/BUILD-INFO.txt
+            ${{ runner.temp }}/ayhanos-output/config/source-integrity-report.txt
 
-          if git diff --cached --quiet; then
-            echo "Linux source is already up to date."
-          else
-            git commit \
-              -m "Add Linux ${KERNEL_VERSION} source for AyhanOS Kernel v5 [skip ci]"
+          body: |
+            # AyhanOS Linux Kernel 6.18.2
 
-            git push origin "HEAD:${GITHUB_REF_NAME}"
-          fi
+            Architecture: x86_64
 
-      # 12. Build Summary
-      - name: Build Summary
-        if: success()
-        shell: bash
-        run: |
-          set -Eeuo pipefail
+            ## Security
+            - SELinux
+            - AppArmor
+            - BPF LSM
+            - Verified exec security patch
 
-          echo "======================================"
-          echo "       AyhanOS Kernel v5"
-          echo "       BUILD SUCCESSFUL"
-          echo "======================================"
+            ## Configuration
+            - Loadable modules disabled
+            - Modular options converted where supported
+            - Final kernel configuration included
 
-          echo "Linux Version: ${KERNEL_VERSION}"
-          echo "Architecture: x86-64"
-          echo "Security: SELinux + AppArmor + BPF LSM"
-          echo "Virtualization: KVM + Vhost + Virtio"
+            ## Source
+            - Complete Linux source archive
+            - Source integrity report
+            - Build information
 
-          echo "Kernel Build: SUCCESS"
-          echo "Module Installation: SUCCESS"
-          echo "Artifact Upload: SUCCESS"
-          echo "Source Commit/Push: SUCCESS OR NO CHANGES"
-
-          echo "QEMU Test: REMOVED"
-          echo "Initramfs Test: REMOVED"
-
-          echo "======================================"
+            This is a prerelease build.
+            It is not a security certification.
