@@ -1,62 +1,68 @@
-# 🛡️ AyhanOS
+🛡️ AyhanOS
 
-**AyhanOS** is a lightweight, secure, and fully static Linux-based operating system built from scratch. Designed for developers, security researchers, and users who value privacy and performance.
+AyhanOS is a lightweight, security-focused, Linux-based operating system designed for developers, security enthusiasts, and users who value privacy, flexibility, and system control.
 
-![AyhanOS Banner](https://via.placeholder.com/1200x300?text=AyhanOS+-+Security+First)
+«Development Status: Early development. Optimized primarily for QEMU and virtualized environments.»
 
-## 🚀 Key Features
+🚀 Key Features
 
-- **AppArmor Security:** Root-proof sandboxing. Even `root` cannot bypass core security restrictions.
-- **AyhanGuard Firewall:** A custom, fully static kernel-level firewall that blocks malicious ports (HTTP, Telnet, RDP, SMB, etc.) by default.
-- **Thermal Protection:** Monitors CPU temperature. If it exceeds 65°C, the system restarts immediately to prevent hardware damage.
-- **Ultra-Lightweight:** Runs efficiently on low-end hardware and virtual machines (optimized for QEMU).
-- **Fully Static:** Core binaries (like AyhanGuard) are statically compiled. No external dependencies, no missing libraries.
-- **Zero Telemetry:** No Google, no tracking, no bloatware.
+- AppArmor Security: Mandatory Access Control (MAC) support for application confinement and access restrictions.
+- SELinux Support: Linux Security Module integration for advanced mandatory access control.
+- AyhanGuard Firewall: A custom network security component designed to provide additional traffic filtering and protection.
+- Thermal Protection: Hardware temperature monitoring with configurable thermal protection policies.
+- Ultra-Lightweight: Designed to operate efficiently in resource-constrained virtual machines.
+- Static Binaries: Selected core utilities are statically compiled to reduce runtime library dependencies.
+- Privacy-Focused: No built-in telemetry or unnecessary tracking services.
 
-## 🏗️ Architecture
+🏗️ Architecture
 
-- **Kernel:** Custom Linux 6.18.2 (Tiny Core based)
-- **Init System:** Custom POSIX-compliant `init` script
-- **Security:** AppArmor (Enforcing) + AyhanGuard (Kernel-level Raw Sockets)
-- **Package Manager:** Custom (coming soon)
+- Kernel: Linux 6.18.2-based custom kernel.
+- Init System: Custom POSIX-oriented init implementation.
+- Security: AppArmor and SELinux support, subject to configuration and policy availability.
+- Firewall: AyhanGuard custom network security component.
+- Virtualization: QEMU-focused development and testing.
+- Package Manager: Custom package manager (planned).
 
-## 📥 Download & Installation
+📥 Download & Installation
 
-> **Note:** AyhanOS is currently in early development. Public releases will be available soon.
+AyhanOS Kernel v2 is publicly available in the GitHub Releases section.
 
-1. Download the latest `.img` or `.iso` from the **Releases** section.
-2. Write the image to a USB drive or run it in **QEMU**:
+Current Architecture Warning:
 
-```bash
-qemu-system-x86_64 \
-  -kernel vmlinuz-ultimate \
-  -append "root=/dev/sda rw console=ttyS0 loglevel=3 security=apparmor apparmor=1 quiet" \
-  -drive file=ayhan_disk_3g.img,format=raw,if=ide \
-  -device virtio-net-pci,netdev=n0 \
-  -netdev user,id=n0 \
-  -device virtio-rng-pci \
-  -accel tcg,thread=multi \
-  -smp 4 \
-  -nographic \
-  -m 2048
-```
+⚠️ AyhanOS Kernel v2 is compiled for x86-32 (i686).
+
+Compatibility with x86-64 (AMD64) environments has not been verified. Use an x86-32-compatible environment.
+
+QEMU
+
+See the release documentation for the appropriate kernel image, disk image, and boot configuration.
 
 🗄️ The AyhanOS Archive
 
-We believe in preserving history. Every version of AyhanOS is permanently archived. Old files are protected as digital history and will never be removed.
+We believe in preserving the development history of AyhanOS.
+
+Our goal is to maintain an archive of previous releases and important development milestones.
+
+Archived versions are retained as historical project records whenever possible.
 
 🤝 Contributing
 
-We welcome contributions! Please read our CONTRIBUTING.md for guidelines.
+Contributions, testing, bug reports, and technical feedback are welcome.
+
+Please read "CONTRIBUTING.md" before submitting contributions.
 
 ⚠️ Important Notice
 
-AyhanOS is optimized for QEMU and virtualized environments. Installing on bare-metal hardware is possible but currently not recommended for production. We are working on expanding hardware support.
+AyhanOS is primarily developed and tested for QEMU and virtualized environments.
+
+Bare-metal hardware compatibility is not guaranteed. Production deployment is not recommended until appropriate hardware compatibility, security, and stability testing has been completed.
 
 📜 License
 
-AyhanOS is licensed under the GNU General Public License v2.0 (GPLv3). See the LICENSE file for details.
+AyhanOS is distributed under the GNU General Public License, version 2.0.
+
+See the "LICENSE" file for the exact licensing terms and applicable component licenses.
 
 ---
 
-Built with ❤️ by AyhanDeveloper.
+Built with ❤️ by AyhanDevloper.
