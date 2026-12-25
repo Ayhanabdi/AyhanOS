@@ -55,7 +55,7 @@ AyhanOS is optimized for QEMU and virtualized environments. Installing on bare-m
 
 📜 License
 
-AyhanOS is licensed under the GNU General Public License v3.0 (GPLv3). See the LICENSE file for details.
+AyhanOS is licensed under the GNU General Public License v2.0 (GPLv3). See the LICENSE file for details.
 
 ---
 
